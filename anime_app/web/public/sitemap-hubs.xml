@@ -236,13 +236,13 @@
     <priority>0.8</priority>
   </url>
   <url>
-    <loc>https://kuroanime-flax.vercel.app/genre/mythology</loc>
+    <loc>https://kuroanime-flax.vercel.app/genre/suspense</loc>
     <lastmod>2026-11-28</lastmod>
     <changefreq>weekly</changefreq>
     <priority>0.8</priority>
   </url>
   <url>
-    <loc>https://kuroanime-flax.vercel.app/genre/suspense</loc>
+    <loc>https://kuroanime-flax.vercel.app/genre/mythology</loc>
     <lastmod>2026-11-28</lastmod>
     <changefreq>weekly</changefreq>
     <priority>0.8</priority>
@@ -374,13 +374,13 @@
     <priority>0.8</priority>
   </url>
   <url>
-    <loc>https://kuroanime-flax.vercel.app/genre/racing</loc>
+    <loc>https://kuroanime-flax.vercel.app/genre/girls-love</loc>
     <lastmod>2026-11-28</lastmod>
     <changefreq>weekly</changefreq>
     <priority>0.8</priority>
   </url>
   <url>
-    <loc>https://kuroanime-flax.vercel.app/genre/girls-love</loc>
+    <loc>https://kuroanime-flax.vercel.app/genre/racing</loc>
     <lastmod>2026-11-28</lastmod>
     <changefreq>weekly</changefreq>
     <priority>0.8</priority>
@@ -434,6 +434,12 @@
     <priority>0.8</priority>
   </url>
   <url>
+    <loc>https://kuroanime-flax.vercel.app/genre/avant-garde</loc>
+    <lastmod>2026-11-28</lastmod>
+    <changefreq>weekly</changefreq>
+    <priority>0.8</priority>
+  </url>
+  <url>
     <loc>https://kuroanime-flax.vercel.app/genre/cgdct</loc>
     <lastmod>2026-11-28</lastmod>
     <changefreq>weekly</changefreq>
@@ -447,12 +453,6 @@
   </url>
   <url>
     <loc>https://kuroanime-flax.vercel.app/genre/delinquents</loc>
-    <lastmod>2026-11-28</lastmod>
-    <changefreq>weekly</changefreq>
-    <priority>0.8</priority>
-  </url>
-  <url>
-    <loc>https://kuroanime-flax.vercel.app/genre/avant-garde</loc>
     <lastmod>2026-11-28</lastmod>
     <changefreq>weekly</changefreq>
     <priority>0.8</priority>
