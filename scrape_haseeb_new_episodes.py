@@ -48,24 +48,24 @@ session.headers.update(HEADERS)
 adapter = HTTPAdapter(
     pool_connections=40,
     pool_maxsize=40,
-    max_retries=Retry(total=3, backoff_factor=0.2, status_forcelist=[500, 502, 503, 504]),
+    max_retries=Retry(total=1, backoff_factor=0.1, status_forcelist=[502, 503, 504]),
 )
 session.mount("https://", adapter)
 session.mount("http://", adapter)
 
 
-def fetch_json(url: str, params: dict = None, retries: int = 3, timeout: int = 8):
+def fetch_json(url: str, params: dict = None, retries: int = 2, timeout: int = 6):
     for attempt in range(retries):
         try:
             r = session.get(url, params=params, timeout=timeout)
             if r.status_code == 200:
                 return r.json()
             elif r.status_code == 429:
-                time.sleep(1.2 * (attempt + 1))
-            elif r.status_code in (404, 400):
+                time.sleep(1.0 * (attempt + 1))
+            elif r.status_code in (404, 400, 500):
                 return None
         except Exception:
-            time.sleep(0.2)
+            time.sleep(0.15)
     return None
 
 
@@ -87,8 +87,9 @@ def sync_haseeb_copies():
         ]
         for t in targets:
             os.makedirs(os.path.dirname(t), exist_ok=True)
-            with gzip.open(t, "wb") as f_out:
-                f_out.write(data)
+            comp = gzip.compress(data, compresslevel=6, mtime=0)
+            with open(t, "wb") as f_out:
+                f_out.write(comp)
     except Exception as e:
         print(f"Error syncing haseeb_server.db archives: {e}")
 
@@ -127,7 +128,8 @@ def resolve_single_stream(oni_id: int, ep_no: int, stype: str, providers: list):
         p = fetch_json(
             f"{ANIME_API}/{oni_id}/parts",
             params={"episode": ep_no, "type": stype, "server": prov},
-            timeout=5,
+            retries=1,
+            timeout=4,
         )
         if p and p.get("sources"):
             sources = p.get("sources", [])
@@ -182,22 +184,83 @@ def main():
                 seen_ids.add(it["id"])
                 candidate_items.append(it)
 
-    print(f"Discovered {len(candidate_items)} priority items to check for updates.")
+    # Fallback/supplement: also check all currently airing / 2026 anime already tracked in haseeb_server.db
+    # (critical when upstream popular/catalog endpoints return empty or 500)
+    airing_al_ids = set()
+    if os.path.exists(HIANIME_DB_PATH):
+        try:
+            hc = sqlite3.connect(HIANIME_DB_PATH, timeout=10)
+            for (al_r,) in hc.execute("SELECT anilist_id FROM anime WHERE status = 'Currently Airing' AND anilist_id IS NOT NULL").fetchall():
+                airing_al_ids.add(int(al_r))
+            hc.close()
+        except Exception:
+            pass
 
-    c.execute("SELECT onianime_id, episode_count FROM anime")
-    existing_oni_counts = dict(c.fetchall())
+    c.execute("""
+        SELECT onianime_id, anime_id, anilist_id, title, title_english, title_romaji,
+               type, status, season_year, poster_url, episode_count
+        FROM anime
+        WHERE onianime_id IS NOT NULL
+    """)
+    existing_oni_counts = {}
+    existing_by_al = {}
+    for oid, aid, al_r, t, t_en, t_rom, typ, stat, syr, post, epc in c.fetchall():
+        oid_i = int(oid)
+        existing_oni_counts[oid_i] = int(epc or 0)
+        if al_r is not None:
+            existing_by_al[int(al_r)] = int(aid)
+        is_airing_cand = (
+            stat in ("Releasing", "Currently Airing", "Not Yet Released")
+            or (syr is not None and int(syr) >= 2026)
+            or (al_r is not None and int(al_r) in airing_al_ids)
+        )
+        if is_airing_cand and oid_i not in seen_ids:
+            seen_ids.add(oid_i)
+            candidate_items.append({
+                "id": oid_i,
+                "anilistId": int(al_r) if al_r is not None else None,
+                "eng_name": t_en or t or "",
+                "name": t_rom or t or "",
+                "type": typ or "TV",
+                "status": stat or "Releasing",
+                "release_year": syr,
+                "image": post or "",
+            })
+
+    print(f"Discovered {len(candidate_items)} priority & airing items to check for updates.")
 
     new_anime_added = 0
     new_eps_added = 0
     new_streams_added = 0
 
-    for item in candidate_items:
+    def _fetch_item_eps(item):
+        oid = item.get("id")
+        if not oid:
+            return item, None
+        return item, fetch_json(f"{ANIME_API}/{oid}/episodes/new", retries=1, timeout=6)
+
+    fetched_items = []
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        futs = [pool.submit(_fetch_item_eps, it) for it in candidate_items]
+        for done_idx, fut in enumerate(as_completed(futs), 1):
+            try:
+                fetched_items.append(fut.result())
+            except Exception:
+                pass
+            if done_idx % 100 == 0 or done_idx == len(candidate_items):
+                print(f"  Probed {done_idx}/{len(candidate_items)} items...", flush=True)
+
+    for item, ep_data in fetched_items:
         oni_id = item.get("id")
-        if not oni_id:
+        if not oni_id or not ep_data or not ep_data.get("episodes"):
             continue
 
-        al_raw = item.get("anilist") or item.get("anilistId")
+        al_raw = item.get("anilist") or item.get("anilistId") or (ep_data.get("meta") or {}).get("anilist")
         al_id = int(al_raw) if al_raw and str(al_raw).isdigit() else None
+
+        # Prevent duplicate-AniList ID collision from overwriting an existing canonical row
+        if int(oni_id) not in existing_oni_counts and al_id and al_id in existing_by_al:
+            continue
 
         if al_id and al_id in ref_by_al:
             anime_id = ref_by_al[al_id]["anime_id"]
@@ -206,13 +269,9 @@ def main():
         else:
             anime_id = 3000000 + int(oni_id)
 
-        title_en = item.get("eng_name") or ""
-        title_nat = item.get("name") or ""
+        title_en = item.get("eng_name") or (ep_data.get("meta") or {}).get("eng_name") or ""
+        title_nat = item.get("name") or (ep_data.get("meta") or {}).get("name") or ""
         display_title = title_en or title_nat or f"Anime {oni_id}"
-
-        ep_data = fetch_json(f"{ANIME_API}/{oni_id}/episodes/new")
-        if not ep_data or not ep_data.get("episodes"):
-            continue
 
         episodes = ep_data.get("episodes", [])
         if not episodes:
@@ -262,23 +321,35 @@ def main():
 
         if ep_insert_list or is_new_anime:
             ts = time.strftime("%Y-%m-%d %H:%M:%S")
-            c.execute("""
-                INSERT OR REPLACE INTO anime (
-                    anime_id, onianime_id, anilist_id, title, title_english, title_romaji,
-                    japanese_name, type, status, genres, duration, season, season_year,
-                    anilist_score, anilist_popularity, poster_url, poster_large,
-                    episode_count, subbed_count, dubbed_count, scraped_at
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-            """, (
-                anime_id, int(oni_id), al_id, display_title, title_en, title_nat,
-                title_nat, item.get("type") or "TV", item.get("status") or "Finished",
-                "", "", item.get("theme") or "", item.get("release_year"),
-                None, item.get("watched") or 0, item.get("image") or "", item.get("image") or "",
-                len(episodes),
-                len(episodes) if any(e.get("hasSub") for e in episodes) else 0,
-                len(episodes) if any(e.get("hasDub") for e in episodes) else 0,
-                ts,
-            ))
+            sub_cnt = len(episodes) if any(e.get("hasSub") for e in episodes) else 0
+            dub_cnt = len(episodes) if any(e.get("hasDub") for e in episodes) else 0
+            if is_new_anime:
+                c.execute("""
+                    INSERT OR REPLACE INTO anime (
+                        anime_id, onianime_id, anilist_id, title, title_english, title_romaji,
+                        japanese_name, type, status, genres, duration, season, season_year,
+                        anilist_score, anilist_popularity, poster_url, poster_large,
+                        episode_count, subbed_count, dubbed_count, scraped_at
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """, (
+                    anime_id, int(oni_id), al_id, display_title, title_en, title_nat,
+                    title_nat, item.get("type") or "TV", item.get("status") or "Finished",
+                    "", "", item.get("theme") or "", item.get("release_year"),
+                    None, item.get("watched") or 0, item.get("image") or "", item.get("image") or "",
+                    len(episodes), sub_cnt, dub_cnt, ts,
+                ))
+                existing_oni_counts[int(oni_id)] = len(episodes)
+                if al_id:
+                    existing_by_al[al_id] = anime_id
+            else:
+                c.execute("""
+                    UPDATE anime
+                    SET episode_count = MAX(COALESCE(episode_count, 0), ?),
+                        subbed_count = MAX(COALESCE(subbed_count, 0), ?),
+                        dubbed_count = MAX(COALESCE(dubbed_count, 0), ?),
+                        scraped_at = ?
+                    WHERE anime_id = ?
+                """, (len(episodes), sub_cnt, dub_cnt, ts, anime_id))
 
             if ep_insert_list:
                 c.executemany("""
