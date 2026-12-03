@@ -1403,7 +1403,9 @@ export class NetflixPlayer {
     // Ensure audio is unlocked and unmuted at the start of every stream load
     this.unlockVideoAudio();
 
-    if (Hls.isSupported()) {
+    const isDirectMp4 = Boolean(this.streamData?.is_mp4);
+
+    if (!isDirectMp4 && Hls.isSupported()) {
       const isMobile = /Mobi|Android|iPhone|iPad/i.test(navigator.userAgent);
       const hls = new Hls({
         maxBufferLength: isMobile ? 35 : 50,
@@ -1514,7 +1516,7 @@ export class NetflixPlayer {
           this.switchToIframeFallback();
         }
       });
-    } else if (this.video.canPlayType('application/vnd.apple.mpegurl')) {
+    } else if (isDirectMp4 || this.video.canPlayType('application/vnd.apple.mpegurl')) {
       this.video.src = nativeHttpUrl || playlistUrl;
       this.video.addEventListener('loadedmetadata', () => {
         const targetSeek = (seekTime !== null && seekTime > 0) ? seekTime : (this.initialTime > 0 ? this.initialTime : null);

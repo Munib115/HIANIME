@@ -1512,41 +1512,46 @@ def episode_streams(episode_id: str, anime_id: Optional[int] = None):
                         )
                         if _oni_ep_resp.status_code == 200:
                             _oni_ep_data = _oni_ep_resp.json()
+                        elif _oni_ep_resp.status_code >= 500:
+                            oni_id = None
                     except Exception:
                         pass
 
-                    _oni_eps = (_oni_ep_data or {}).get("episodes", [])
-                    _ep_obj = next((e for e in _oni_eps if int(e.get("ep") or 1) == ep_no), _oni_eps[0] if _oni_eps else {})
-                    _sub_provs = _ep_obj.get("subProviders") or []
-                    _dub_provs = _ep_obj.get("dubProviders") or []
+                    _oni_eps = (_oni_ep_data or {}).get("episodes", []) if oni_id else []
+                    if oni_id:
+                        _ep_obj = next((e for e in _oni_eps if int(e.get("ep") or 1) == ep_no), _oni_eps[0] if _oni_eps else {})
+                        _sub_provs = _ep_obj.get("subProviders") or []
+                        _dub_provs = _ep_obj.get("dubProviders") or []
 
-                    for stype in ("sub", "dub"):
-                        _providers_for_type = _sub_provs if stype == "sub" else _dub_provs
-                        _candidate_provs = list(_providers_for_type) + [p for p in ("kaa", "yuki", "animedunya") if p not in _providers_for_type]
-                        _stream_found = False
-                        for _prov in _candidate_provs[:3]:
-                            try:
-                                pr = _STREAM_SESSION.get(
-                                    f"https://onianime.eu/api/anime/{oni_id}/parts",
-                                    params={"episode": ep_no, "type": stype, "server": _prov},
-                                    headers={"User-Agent": _STREAM_HEADERS["User-Agent"], "Referer": "https://onianime.eu/home"},
-                                    timeout=2.0,
-                                )
-                                if pr.status_code == 200:
-                                    pjson = pr.json()
-                                    if pjson.get("sources"):
-                                        src = pjson["sources"][0].get("src")
-                                        if src:
-                                            haseeb_data.append({
-                                                "type": stype,
-                                                "server_name": "Haseeb",
-                                                "provider": _prov,
-                                                "embed_url": src,
-                                            })
-                                            _stream_found = True
-                                            break
-                            except Exception:
-                                pass
+                        for stype in ("sub", "dub"):
+                            _providers_for_type = _sub_provs if stype == "sub" else _dub_provs
+                            _candidate_provs = list(_providers_for_type) + [p for p in ("kaa", "yuki", "animedunya") if p not in _providers_for_type]
+                            _stream_found = False
+                            for _prov in _candidate_provs[:3]:
+                                try:
+                                    pr = _STREAM_SESSION.get(
+                                        f"https://onianime.eu/api/anime/{oni_id}/parts",
+                                        params={"episode": ep_no, "type": stype, "server": _prov},
+                                        headers={"User-Agent": _STREAM_HEADERS["User-Agent"], "Referer": "https://onianime.eu/home"},
+                                        timeout=2.0,
+                                    )
+                                    if pr.status_code == 200:
+                                        pjson = pr.json()
+                                        if pjson.get("sources"):
+                                            src = pjson["sources"][0].get("src")
+                                            if src:
+                                                haseeb_data.append({
+                                                    "type": stype,
+                                                    "server_name": "Haseeb",
+                                                    "provider": _prov,
+                                                    "embed_url": src,
+                                                })
+                                                _stream_found = True
+                                                break
+                                    elif pr.status_code >= 500:
+                                        break
+                                except Exception:
+                                    pass
                         # Both sub and dub loops run independently
             except Exception:
                 pass
@@ -1740,7 +1745,56 @@ def _deobfuscate_payload(blob: str, key: str = "otaku-embed-v1") -> dict:
     return json.loads(urllib.parse.unquote(xored))
 
 
-def _parse_master_variants(master_text: str, master_url: str):
+def _unwrap_onianime_proxy(url: str):
+    """Unwrap onianime.eu/api/anime/proxy?url=...&referer=... into (inner_url, referer)."""
+    if not url:
+        return url, ""
+    parsed = urllib.parse.urlparse(url)
+    if "onianime.eu" in (parsed.netloc or "").lower() and "/api/anime/proxy" in (parsed.path or ""):
+        qs = urllib.parse.parse_qs(parsed.query)
+        inner = (qs.get("url") or [""])[0]
+        ref = (qs.get("referer") or [""])[0]
+        if inner:
+            return inner, ref
+    return url, ""
+
+
+def _infer_stream_referer(url: str, ref: str = "") -> str:
+    if ref:
+        return ref
+    host = (urllib.parse.urlparse(url).netloc or "").lower()
+    if "nexabloom.top" in host:
+        return "https://megaplay.buzz/"
+    if "krussdomi.com" in host:
+        return "https://krussdomi.com/"
+    if "animegg.org" in host:
+        return "https://www.animegg.org/"
+    return ""
+
+
+def _build_stream_headers(url: str, ref: str = "") -> dict:
+    inferred_ref = _infer_stream_referer(url, ref)
+    if inferred_ref:
+        parsed_ref = urllib.parse.urlparse(inferred_ref)
+        origin = f"{parsed_ref.scheme}://{parsed_ref.netloc}" if parsed_ref.scheme and parsed_ref.netloc else ""
+        hdrs = {
+            "User-Agent": _STREAM_HEADERS["User-Agent"],
+            "Referer": inferred_ref,
+        }
+        if origin:
+            hdrs["Origin"] = origin
+        return hdrs
+    return dict(_STREAM_HEADERS)
+
+
+def _proxy_query(target_url: str, ref: str = "") -> str:
+    q = f"url={urllib.parse.quote(target_url, safe='')}"
+    if ref:
+        q += f"&ref={urllib.parse.quote(ref, safe='')}"
+    return q
+
+
+def _parse_master_variants(master_text: str, master_url: str, ref: str = ""):
     """Extract quality levels from master.m3u8 text."""
     lines = [ln.strip() for ln in master_text.splitlines() if ln.strip()]
     qualities = []
@@ -1769,7 +1823,7 @@ def _parse_master_variants(master_text: str, master_url: str):
                     "bandwidth": bandwidth,
                     "label": label,
                     "raw_url": full_url,
-                    "url": f"/api/player/hls?url={urllib.parse.quote(full_url, safe='')}",
+                    "url": f"/api/player/hls?{_proxy_query(full_url, ref)}",
                 })
                 i += 2
                 continue
@@ -1782,7 +1836,7 @@ _RESOLVE_CACHE: dict = {}
 _HLS_PLAYLIST_CACHE: dict = {}
 
 
-def _rewrite_hls_playlist(raw_text: str, url: str) -> str:
+def _rewrite_hls_playlist(raw_text: str, url: str, ref: str = "") -> str:
     """Rewrite a master or media .m3u8 playlist so all sub-playlists and segments route via our fast proxy."""
     out_lines = []
     for raw_line in raw_text.splitlines():
@@ -1798,8 +1852,8 @@ def _rewrite_hls_playlist(raw_text: str, url: str) -> str:
                     u = urllib.parse.urljoin(url, raw_uri)
                     parsed_u = urllib.parse.urlparse(u)
                     if parsed_u.path.endswith(".m3u8"):
-                        return f'URI="/api/player/hls?url={urllib.parse.quote(u, safe="")}"'
-                    return f'URI="/api/player/segment?url={urllib.parse.quote(u, safe="")}"'
+                        return f'URI="/api/player/hls?{_proxy_query(u, ref)}"'
+                    return f'URI="/api/player/segment?{_proxy_query(u, ref)}"'
                 line = re.sub(r'URI="([^"]+)"', _repl_uri, line)
             out_lines.append(line)
             continue
@@ -1807,18 +1861,50 @@ def _rewrite_hls_playlist(raw_text: str, url: str) -> str:
         full_url = urllib.parse.urljoin(url, line)
         parsed_target = urllib.parse.urlparse(full_url)
         if parsed_target.path.endswith(".m3u8"):
-            out_lines.append(f"/api/player/hls?url={urllib.parse.quote(full_url, safe='')}")
+            out_lines.append(f"/api/player/hls?{_proxy_query(full_url, ref)}")
         else:
-            out_lines.append(f"/api/player/segment?url={urllib.parse.quote(full_url, safe='')}")
+            out_lines.append(f"/api/player/segment?{_proxy_query(full_url, ref)}")
 
     return "\n".join(out_lines)
+
+
+def _warm_hls_master(master_url: str, req_headers: dict, ref: str = ""):
+    """Fetch master.m3u8, rewrite it, parse quality variants, and pre-warm top 2 variants."""
+    qualities = []
+    master_playlist_text = ""
+    mr = _STREAM_SESSION.get(master_url, headers=req_headers, timeout=(2.5, 6.0))
+    if mr.status_code == 200 and "#EXTM3U" in mr.text:
+        master_playlist_text = _rewrite_hls_playlist(mr.text, master_url, ref=ref)
+        _HLS_PLAYLIST_CACHE[(master_url, ref)] = (_time.time(), master_playlist_text)
+        qualities = _parse_master_variants(mr.text, master_url, ref=ref)
+        if qualities:
+            from concurrent.futures import ThreadPoolExecutor
+
+            def _warm_variant(q_item):
+                raw_v = q_item["raw_url"]
+                try:
+                    vr = _STREAM_SESSION.get(raw_v, headers=req_headers, timeout=(2.5, 5.5))
+                    if vr.status_code == 200 and "#EXTM3U" in vr.text:
+                        rewritten = _rewrite_hls_playlist(vr.text, raw_v, ref=ref)
+                        _HLS_PLAYLIST_CACHE[(raw_v, ref)] = (_time.time(), rewritten)
+                        return rewritten
+                except Exception:
+                    pass
+                return ""
+
+            targets = qualities[:2]
+            with ThreadPoolExecutor(max_workers=len(targets)) as ex:
+                for q_item, pl_text in zip(targets, ex.map(_warm_variant, targets)):
+                    if pl_text:
+                        q_item["playlist_text"] = pl_text
+    return mr.status_code, master_playlist_text, qualities
 
 
 @router.get("/player/resolve")
 def player_resolve(url: str = Query(...)):
     """
     Extract direct HLS master playlist, quality variants, multi-language VTT subtitles,
-    and intro/outro skip timestamps from an embed URL, with in-memory caching and playlist pre-warming.
+    and intro/outro skip timestamps from an embed URL or direct Haseeb stream/proxy URL.
     """
     if not url.startswith("http://") and not url.startswith("https://"):
         raise HTTPException(status_code=400, detail="Invalid embed URL")
@@ -1829,6 +1915,59 @@ def player_resolve(url: str = Query(...)):
         return cached_res[1]
 
     try:
+        actual_url, custom_ref = _unwrap_onianime_proxy(url)
+        parsed_actual = urllib.parse.urlparse(actual_url)
+        actual_path_lower = (parsed_actual.path or "").lower()
+        is_unwrapped_proxy = actual_url != url
+
+        # Direct MP4 (e.g. Haseeb animegg provider)
+        if ".mp4" in actual_path_lower or "animegg.org/play/" in actual_url.lower():
+            mp4_proxy = f"/api/player/segment?{_proxy_query(actual_url, custom_ref)}"
+            result_payload = {
+                "ok": True,
+                "embed_url": url,
+                "is_mp4": True,
+                "mp4_url": mp4_proxy,
+                "raw_master_url": actual_url,
+                "master_url": mp4_proxy,
+                "master_playlist": "",
+                "qualities": [],
+                "subtitles": [],
+                "skip": {"intro": None, "outro": None},
+                "poster": "",
+                "video_id": None,
+                "download_url": mp4_proxy,
+            }
+            if len(_RESOLVE_CACHE) > 200:
+                _RESOLVE_CACHE.clear()
+            _RESOLVE_CACHE[url] = (_time.time(), result_payload)
+            return result_payload
+
+        # Direct HLS .m3u8 (e.g. Haseeb yuki/kaa/anizone providers)
+        if actual_path_lower.endswith(".m3u8") or ".m3u8" in actual_path_lower or is_unwrapped_proxy:
+            req_hdrs = _build_stream_headers(actual_url, custom_ref)
+            eff_ref = _infer_stream_referer(actual_url, custom_ref)
+            status_code, master_playlist_text, qualities = _warm_hls_master(actual_url, req_hdrs, ref=eff_ref)
+            if status_code != 200 or not master_playlist_text:
+                raise HTTPException(status_code=502, detail=f"Direct HLS upstream returned {status_code}")
+            result_payload = {
+                "ok": True,
+                "embed_url": url,
+                "raw_master_url": actual_url,
+                "master_url": f"/api/player/hls?{_proxy_query(actual_url, eff_ref)}",
+                "master_playlist": master_playlist_text,
+                "qualities": qualities,
+                "subtitles": [],
+                "skip": {"intro": None, "outro": None},
+                "poster": "",
+                "video_id": None,
+                "download_url": "",
+            }
+            if len(_RESOLVE_CACHE) > 200:
+                _RESOLVE_CACHE.clear()
+            _RESOLVE_CACHE[url] = (_time.time(), result_payload)
+            return result_payload
+
         r = _STREAM_SESSION.get(url, headers={
             "User-Agent": _STREAM_HEADERS["User-Agent"],
             "Referer": "https://hianime.at/",
@@ -1845,36 +1984,10 @@ def player_resolve(url: str = Query(...)):
         if not master_url:
             raise HTTPException(status_code=422, detail="No HLS source URL in payload")
 
-        # Fetch master.m3u8 to discover quality variants & pre-warm rewritten playlists inline
         qualities = []
         master_playlist_text = ""
         try:
-            mr = _STREAM_SESSION.get(master_url, headers=_STREAM_HEADERS, timeout=(2.5, 6.0))
-            if mr.status_code == 200 and "#EXTM3U" in mr.text:
-                master_playlist_text = _rewrite_hls_playlist(mr.text, master_url)
-                _HLS_PLAYLIST_CACHE[master_url] = (_time.time(), master_playlist_text)
-                qualities = _parse_master_variants(mr.text, master_url)
-                if qualities:
-                    from concurrent.futures import ThreadPoolExecutor
-
-                    def _warm_variant(q_item):
-                        raw_v = q_item["raw_url"]
-                        try:
-                            vr = _STREAM_SESSION.get(raw_v, headers=_STREAM_HEADERS, timeout=(2.5, 5.5))
-                            if vr.status_code == 200 and "#EXTM3U" in vr.text:
-                                rewritten = _rewrite_hls_playlist(vr.text, raw_v)
-                                _HLS_PLAYLIST_CACHE[raw_v] = (_time.time(), rewritten)
-                                return rewritten
-                        except Exception:
-                            pass
-                        return ""
-
-                    # Pre-fetch top 2 variants in parallel so client has 0ms playlist startup for Auto, 1080p, or 720p
-                    targets = qualities[:2]
-                    with ThreadPoolExecutor(max_workers=len(targets)) as ex:
-                        for q_item, pl_text in zip(targets, ex.map(_warm_variant, targets)):
-                            if pl_text:
-                                q_item["playlist_text"] = pl_text
+            _, master_playlist_text, qualities = _warm_hls_master(master_url, _STREAM_HEADERS, ref="")
         except Exception:
             pass
 
@@ -1921,13 +2034,15 @@ def _normalize_segment_url(seg_url: str, origin: str) -> str:
 
 
 @router.get("/player/hls")
-def player_hls(url: str = Query(...)):
+def player_hls(url: str = Query(...), ref: str = Query("")):
     """Proxy and rewrite master or media .m3u8 playlists with in-memory caching."""
     if not url.startswith("http://") and not url.startswith("https://"):
         raise HTTPException(status_code=400, detail="Invalid HLS URL")
 
+    eff_ref = _infer_stream_referer(url, ref)
+    cache_key = (url, eff_ref)
     now = _time.time()
-    cached_pl = _HLS_PLAYLIST_CACHE.get(url)
+    cached_pl = _HLS_PLAYLIST_CACHE.get(cache_key)
     if cached_pl and (now - cached_pl[0]) < 300:
         return Response(
             content=cached_pl[1],
@@ -1939,14 +2054,14 @@ def player_hls(url: str = Query(...)):
         )
 
     try:
-        r = _STREAM_SESSION.get(url, headers=_STREAM_HEADERS, timeout=10)
+        r = _STREAM_SESSION.get(url, headers=_build_stream_headers(url, eff_ref), timeout=10)
         if r.status_code != 200:
             raise HTTPException(status_code=r.status_code, detail="Upstream HLS playlist error")
 
-        content = _rewrite_hls_playlist(r.text, url)
+        content = _rewrite_hls_playlist(r.text, url, ref=eff_ref)
         if len(_HLS_PLAYLIST_CACHE) > 300:
             _HLS_PLAYLIST_CACHE.clear()
-        _HLS_PLAYLIST_CACHE[url] = (_time.time(), content)
+        _HLS_PLAYLIST_CACHE[cache_key] = (_time.time(), content)
         return Response(
             content=content,
             media_type="application/vnd.apple.mpegurl",
@@ -1962,8 +2077,8 @@ def player_hls(url: str = Query(...)):
 
 
 @router.get("/player/segment")
-def player_segment(request: Request, url: str = Query(...)):
-    """Proxy an individual MPEG-TS video segment with fast chunked streaming, Range pass-through, and mirror failover."""
+def player_segment(request: Request, url: str = Query(...), ref: str = Query("")):
+    """Proxy an individual MPEG-TS video segment or direct MP4 with fast chunked streaming, Range pass-through, and mirror failover."""
     if not url.startswith("http://") and not url.startswith("https://"):
         raise HTTPException(status_code=400, detail="Invalid segment URL")
 
@@ -1975,7 +2090,7 @@ def player_segment(request: Request, url: str = Query(...)):
             if alt not in candidate_urls:
                 candidate_urls.append(alt)
 
-    req_hdrs = dict(_STREAM_HEADERS)
+    req_hdrs = _build_stream_headers(url, ref)
     range_hdr = request.headers.get("range")
     if range_hdr:
         req_hdrs["Range"] = range_hdr
@@ -10620,162 +10735,4 @@ def _build_anime_ssr_response(anime_ident: str, ep_num: Optional[int] = None, is
         title=page_title,
         description=page_desc,
         canonical_path=canonical_path,
-        og_image=poster_img,
-        og_type="video.episode" if (is_watch or ep_num) else "video.tv_show",
-        schema_obj={"@context": "https://schema.org", "@graph": [breadcrumb_schema, series_schema, video_schema, faq_schema]},
-        ssr_body_html=ssr_body,
-    )
-
-
-@app.get("/anime/{anime_ident}", response_class=HTMLResponse, include_in_schema=False)
-def ssr_anime_page(anime_ident: str, ep: Optional[int] = Query(None)):
-    return _build_anime_ssr_response(anime_ident, ep_num=ep, is_watch=False)
-
-
-@app.get("/watch/{anime_ident}", response_class=HTMLResponse, include_in_schema=False)
-def ssr_watch_page(anime_ident: str, ep: int = Query(1)):
-    return _build_anime_ssr_response(anime_ident, ep_num=ep, is_watch=True)
-
-
-def _build_collection_ssr(title: str, heading: str, description: str, canonical_path: str, items: list[dict]) -> HTMLResponse:
-    list_elems = []
-    links_html = []
-    for idx, it in enumerate(items[:24], start=1):
-        eng, romaji, combined = _dual_anime_names(it)
-        slug = it.get("slug") or get_anime_slug(it["anime_id"], eng)
-        url = f"{SITE_ORIGIN}/anime/{slug}"
-        list_elems.append({
-            "@type": "ListItem",
-            "position": idx,
-            "name": combined,
-            "url": url,
-        })
-        links_html.append(f'<li><a href="/anime/{_html.escape(slug)}">Watch {_html.escape(combined)} Sub &amp; Dub</a></li>')
-
-    schema_obj = {
-        "@context": "https://schema.org",
-        "@type": "CollectionPage",
-        "name": heading,
-        "description": description,
-        "url": f"{SITE_ORIGIN}{canonical_path}",
-        "mainEntity": {
-            "@type": "ItemList",
-            "itemListElement": list_elems,
-        },
-    }
-    ssr_body = (
-        f'<section><h1>{_html.escape(heading)}</h1><p>{_html.escape(description)}</p>'
-        f'<ul>{"".join(links_html)}</ul></section>'
-    )
-    return _render_ssr_html(
-        title=title,
-        description=description,
-        canonical_path=canonical_path,
-        schema_obj=schema_obj,
-        ssr_body_html=ssr_body,
-    )
-
-
-@app.get("/genre/{genre_slug}", response_class=HTMLResponse, include_in_schema=False)
-def ssr_genre_page(genre_slug: str):
-    genre_name = _normalize_genre_query(genre_slug) or genre_slug.replace("-", " ").title()
-    data = browse(genre=genre_name, per_page=24, page=1, sort="popular")
-    heading = f"Best {genre_name} Anime to Watch Free in Sub & Dub"
-    desc = f"Discover and stream the best {genre_name} anime series and movies in English Sub and Dub free HD on KuroAnime."
-    return _build_collection_ssr(
-        title=f"{heading} | KuroAnime",
-        heading=heading,
-        description=desc,
-        canonical_path=f"/genre/{slugify_title(genre_name)}",
-        items=data.get("results") or [],
-    )
-
-
-@app.get("/dubbed", response_class=HTMLResponse, include_in_schema=False)
-def ssr_dubbed_page():
-    data = browse(audio="dub", per_page=24, page=1, sort="popular")
-    heading = "Watch English Dubbed Anime Online Free"
-    desc = "Stream thousands of top-rated English dubbed anime series and movies free in HD with zero popup ads on KuroAnime."
-    return _build_collection_ssr(
-        title=f"{heading} | KuroAnime",
-        heading=heading,
-        description=desc,
-        canonical_path="/dubbed",
-        items=data.get("results") or [],
-    )
-
-
-@app.get("/airing", response_class=HTMLResponse, include_in_schema=False)
-def ssr_airing_page():
-    year = _datetime.now(_timezone.utc).year
-    data = browse(status="airing", per_page=24, page=1, sort="popular")
-    heading = f"Currently Airing Seasonal Anime ({year})"
-    desc = f"Watch the latest ongoing and currently airing {year} anime episodes updated daily in Sub and Dub on KuroAnime."
-    return _build_collection_ssr(
-        title=f"{heading} | KuroAnime",
-        heading=heading,
-        description=desc,
-        canonical_path="/airing",
-        items=data.get("results") or [],
-    )
-
-
-@app.get("/advisor", response_class=HTMLResponse, include_in_schema=False)
-def ssr_advisor_page():
-    title = "Prince Vegeta AI Anime Advisor & Recommender | KuroAnime"
-    desc = "Ask Prince Vegeta AI for personalized anime recommendations, plot lookups, or upload any anime screenshot to identify the series and episode."
-    schema_obj = {
-        "@context": "https://schema.org",
-        "@type": "WebApplication",
-        "name": "Prince Vegeta AI Anime Advisor",
-        "applicationCategory": "EntertainmentApplication",
-        "operatingSystem": "Web",
-        "url": f"{SITE_ORIGIN}/advisor",
-        "description": desc,
-    }
-    ssr_body = (
-        '<section><h1>Prince Vegeta AI Anime Advisor &amp; Recommender</h1>'
-        '<p>Get instant personalized anime recommendations by mood, genre, or favorite series, '
-        'or upload an anime character portrait or episode screenshot to identify the anime on KuroAnime.</p></section>'
-    )
-    return _render_ssr_html(
-        title=title,
-        description=desc,
-        canonical_path="/advisor",
-        schema_obj=schema_obj,
-        ssr_body_html=ssr_body,
-    )
-
-
-app.include_router(router, prefix="/api")
-app.include_router(router)
-
-# ─── Standalone / Render Static Frontend Serving ─────────────────────
-if not os.environ.get("VERCEL"):
-    _dist_candidates = [
-        os.path.join(os.getcwd(), "anime_app", "web", "dist"),
-        os.path.join(PARENT_DIR, "anime_app", "web", "dist"),
-        os.path.join(CURRENT_DIR, "..", "web", "dist"),
-    ]
-    for _dist_dir in _dist_candidates:
-        _dist_abs = os.path.abspath(_dist_dir)
-        if os.path.isdir(_dist_abs) and os.path.exists(os.path.join(_dist_abs, "index.html")):
-            from fastapi.staticfiles import StaticFiles
-            from fastapi.responses import FileResponse
-
-            _assets_dir = os.path.join(_dist_abs, "assets")
-            if os.path.isdir(_assets_dir):
-                app.mount("/assets", StaticFiles(directory=_assets_dir), name="assets")
-
-            @app.get("/{full_path:path}", include_in_schema=False)
-            async def serve_spa_frontend(full_path: str):
-                candidate_file = os.path.abspath(os.path.join(_dist_abs, full_path))
-                if (
-                    full_path
-                    and candidate_file.startswith(_dist_abs)
-                    and os.path.isfile(candidate_file)
-                ):
-                    return FileResponse(candidate_file)
-                return FileResponse(os.path.join(_dist_abs, "index.html"))
-
-            break
+... [truncated for diff preview]
