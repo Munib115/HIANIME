@@ -10735,4 +10735,162 @@ def _build_anime_ssr_response(anime_ident: str, ep_num: Optional[int] = None, is
         title=page_title,
         description=page_desc,
         canonical_path=canonical_path,
-... [truncated for diff preview]
+        og_image=poster_img,
+        og_type="video.episode" if (is_watch or ep_num) else "video.tv_show",
+        schema_obj={"@context": "https://schema.org", "@graph": [breadcrumb_schema, series_schema, video_schema, faq_schema]},
+        ssr_body_html=ssr_body,
+    )
+
+
+@app.get("/anime/{anime_ident}", response_class=HTMLResponse, include_in_schema=False)
+def ssr_anime_page(anime_ident: str, ep: Optional[int] = Query(None)):
+    return _build_anime_ssr_response(anime_ident, ep_num=ep, is_watch=False)
+
+
+@app.get("/watch/{anime_ident}", response_class=HTMLResponse, include_in_schema=False)
+def ssr_watch_page(anime_ident: str, ep: int = Query(1)):
+    return _build_anime_ssr_response(anime_ident, ep_num=ep, is_watch=True)
+
+
+def _build_collection_ssr(title: str, heading: str, description: str, canonical_path: str, items: list[dict]) -> HTMLResponse:
+    list_elems = []
+    links_html = []
+    for idx, it in enumerate(items[:24], start=1):
+        eng, romaji, combined = _dual_anime_names(it)
+        slug = it.get("slug") or get_anime_slug(it["anime_id"], eng)
+        url = f"{SITE_ORIGIN}/anime/{slug}"
+        list_elems.append({
+            "@type": "ListItem",
+            "position": idx,
+            "name": combined,
+            "url": url,
+        })
+        links_html.append(f'<li><a href="/anime/{_html.escape(slug)}">Watch {_html.escape(combined)} Sub &amp; Dub</a></li>')
+
+    schema_obj = {
+        "@context": "https://schema.org",
+        "@type": "CollectionPage",
+        "name": heading,
+        "description": description,
+        "url": f"{SITE_ORIGIN}{canonical_path}",
+        "mainEntity": {
+            "@type": "ItemList",
+            "itemListElement": list_elems,
+        },
+    }
+    ssr_body = (
+        f'<section><h1>{_html.escape(heading)}</h1><p>{_html.escape(description)}</p>'
+        f'<ul>{"".join(links_html)}</ul></section>'
+    )
+    return _render_ssr_html(
+        title=title,
+        description=description,
+        canonical_path=canonical_path,
+        schema_obj=schema_obj,
+        ssr_body_html=ssr_body,
+    )
+
+
+@app.get("/genre/{genre_slug}", response_class=HTMLResponse, include_in_schema=False)
+def ssr_genre_page(genre_slug: str):
+    genre_name = _normalize_genre_query(genre_slug) or genre_slug.replace("-", " ").title()
+    data = browse(genre=genre_name, per_page=24, page=1, sort="popular")
+    heading = f"Best {genre_name} Anime to Watch Free in Sub & Dub"
+    desc = f"Discover and stream the best {genre_name} anime series and movies in English Sub and Dub free HD on KuroAnime."
+    return _build_collection_ssr(
+        title=f"{heading} | KuroAnime",
+        heading=heading,
+        description=desc,
+        canonical_path=f"/genre/{slugify_title(genre_name)}",
+        items=data.get("results") or [],
+    )
+
+
+@app.get("/dubbed", response_class=HTMLResponse, include_in_schema=False)
+def ssr_dubbed_page():
+    data = browse(audio="dub", per_page=24, page=1, sort="popular")
+    heading = "Watch English Dubbed Anime Online Free"
+    desc = "Stream thousands of top-rated English dubbed anime series and movies free in HD with zero popup ads on KuroAnime."
+    return _build_collection_ssr(
+        title=f"{heading} | KuroAnime",
+        heading=heading,
+        description=desc,
+        canonical_path="/dubbed",
+        items=data.get("results") or [],
+    )
+
+
+@app.get("/airing", response_class=HTMLResponse, include_in_schema=False)
+def ssr_airing_page():
+    year = _datetime.now(_timezone.utc).year
+    data = browse(status="airing", per_page=24, page=1, sort="popular")
+    heading = f"Currently Airing Seasonal Anime ({year})"
+    desc = f"Watch the latest ongoing and currently airing {year} anime episodes updated daily in Sub and Dub on KuroAnime."
+    return _build_collection_ssr(
+        title=f"{heading} | KuroAnime",
+        heading=heading,
+        description=desc,
+        canonical_path="/airing",
+        items=data.get("results") or [],
+    )
+
+
+@app.get("/advisor", response_class=HTMLResponse, include_in_schema=False)
+def ssr_advisor_page():
+    title = "Prince Vegeta AI Anime Advisor & Recommender | KuroAnime"
+    desc = "Ask Prince Vegeta AI for personalized anime recommendations, plot lookups, or upload any anime screenshot to identify the series and episode."
+    schema_obj = {
+        "@context": "https://schema.org",
+        "@type": "WebApplication",
+        "name": "Prince Vegeta AI Anime Advisor",
+        "applicationCategory": "EntertainmentApplication",
+        "operatingSystem": "Web",
+        "url": f"{SITE_ORIGIN}/advisor",
+        "description": desc,
+    }
+    ssr_body = (
+        '<section><h1>Prince Vegeta AI Anime Advisor &amp; Recommender</h1>'
+        '<p>Get instant personalized anime recommendations by mood, genre, or favorite series, '
+        'or upload an anime character portrait or episode screenshot to identify the anime on KuroAnime.</p></section>'
+    )
+    return _render_ssr_html(
+        title=title,
+        description=desc,
+        canonical_path="/advisor",
+        schema_obj=schema_obj,
+        ssr_body_html=ssr_body,
+    )
+
+
+app.include_router(router, prefix="/api")
+app.include_router(router)
+
+# ─── Standalone / Render Static Frontend Serving ─────────────────────
+if not os.environ.get("VERCEL"):
+    _dist_candidates = [
+        os.path.join(os.getcwd(), "anime_app", "web", "dist"),
+        os.path.join(PARENT_DIR, "anime_app", "web", "dist"),
+        os.path.join(CURRENT_DIR, "..", "web", "dist"),
+    ]
+    for _dist_dir in _dist_candidates:
+        _dist_abs = os.path.abspath(_dist_dir)
+        if os.path.isdir(_dist_abs) and os.path.exists(os.path.join(_dist_abs, "index.html")):
+            from fastapi.staticfiles import StaticFiles
+            from fastapi.responses import FileResponse
+
+            _assets_dir = os.path.join(_dist_abs, "assets")
+            if os.path.isdir(_assets_dir):
+                app.mount("/assets", StaticFiles(directory=_assets_dir), name="assets")
+
+            @app.get("/{full_path:path}", include_in_schema=False)
+            async def serve_spa_frontend(full_path: str):
+                candidate_file = os.path.abspath(os.path.join(_dist_abs, full_path))
+                if (
+                    full_path
+                    and candidate_file.startswith(_dist_abs)
+                    and os.path.isfile(candidate_file)
+                ):
+                    return FileResponse(candidate_file)
+                return FileResponse(os.path.join(_dist_abs, "index.html"))
+
+            break
