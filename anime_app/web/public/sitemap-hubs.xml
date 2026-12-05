@@ -410,13 +410,13 @@
     <priority>0.8</priority>
   </url>
   <url>
-    <loc>https://kuroanime-flax.vercel.app/genre/medical</loc>
+    <loc>https://kuroanime-flax.vercel.app/genre/avant-garde</loc>
     <lastmod>2026-12-05</lastmod>
     <changefreq>weekly</changefreq>
     <priority>0.8</priority>
   </url>
   <url>
-    <loc>https://kuroanime-flax.vercel.app/genre/avant-garde</loc>
+    <loc>https://kuroanime-flax.vercel.app/genre/medical</loc>
     <lastmod>2026-12-05</lastmod>
     <changefreq>weekly</changefreq>
     <priority>0.8</priority>
