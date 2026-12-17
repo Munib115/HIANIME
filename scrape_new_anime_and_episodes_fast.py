@@ -20,8 +20,8 @@ from urllib3.util.retry import Retry
 
 BASE_DIR    = os.path.dirname(os.path.abspath(__file__))
 DB_PATH     = os.environ.get("ANIME_DB") or os.path.join(BASE_DIR, "hianime.db")
-BASE_URL    = "https://hianime.at"
-API_BASE    = "https://hianime.at/api/theme/"
+BASE_URL    = "https://hianime.fm"
+API_BASE    = "https://hianime.fm/api/theme/"
 ANILIST_API = "https://graphql.anilist.co"
 MAX_NEW_ANIME_PER_RUN = int(os.environ.get("MAX_NEW_ANIME_PER_RUN", "35"))
 
@@ -35,7 +35,7 @@ HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
     "Accept": "text/html,application/xhtml+xml,application/json,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9",
-    "Referer": "https://hianime.at/",
+    "Referer": "https://hianime.fm/",
 }
 
 session = requests.Session()

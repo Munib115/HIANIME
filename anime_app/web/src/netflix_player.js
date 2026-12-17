@@ -21,8 +21,18 @@ function _normalizeSoundBoost(val) {
   return Math.min(2, Math.round(num * 20) / 20);
 }
 
+function _resolveStreamProxyBase(apiBase) {
+  if (typeof window !== 'undefined') {
+    const host = (window.location.hostname || '').toLowerCase();
+    if (host.endsWith('.vercel.app') || host === 'localhost' || host === '127.0.0.1') {
+      return '/api';
+    }
+  }
+  return apiBase || '/api';
+}
+
 function _toAbsApiBase(apiBase) {
-  const base = apiBase || '/api';
+  const base = _resolveStreamProxyBase(apiBase);
   if (base.startsWith('http://') || base.startsWith('https://')) return base.replace(/\/$/, '');
   const origin = typeof window !== 'undefined' ? window.location.origin : '';
   return `${origin}${base.startsWith('/') ? '' : '/'}${base}`.replace(/\/$/, '');
@@ -1336,7 +1346,7 @@ export class NetflixPlayer {
           this._reattachRetries += 1;
           this.resolveAndPlay({ seekTime: cur > 1 ? cur : null, bypassCache: true });
         } else {
-          this.switchToIframeFallback();
+          this._handleFatalStreamFailure();
         }
       }
     }, 1000);
@@ -1390,7 +1400,19 @@ export class NetflixPlayer {
     }
   }
 
-  attachHlsSource(playlistUrl, seekTime = null, nativeHttpUrl = null) {
+  async _handleFatalStreamFailure() {
+    if (this.isDestroyed) return;
+    const curTime = this.getCurrentTime();
+    if (typeof this.onServerFallback === 'function') {
+      try {
+        const switched = await this.onServerFallback(this.embedUrl, curTime);
+        if (switched) return;
+      } catch {}
+    }
+    this.switchToIframeFallback();
+  }
+
+  attachHlsSource(playlistUrl, seekTime = null, nativeHttpUrl = null, { pinnedHeight = null, isMasterSource = false } = {}) {
     if (this.isDestroyed || !this.video) return;
     this._clearStallWatchdog();
     this.setLoader(true, 'Loading video stream...');
@@ -1399,6 +1421,7 @@ export class NetflixPlayer {
       this.hls.destroy();
       this.hls = null;
     }
+    this._attachedMasterForEmbed = isMasterSource ? this.embedUrl : null;
 
     // Ensure audio is unlocked and unmuted at the start of every stream load
     this.unlockVideoAudio();
@@ -1445,6 +1468,12 @@ export class NetflixPlayer {
 
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
         if (this.isDestroyed) return;
+        if (pinnedHeight && Array.isArray(hls.levels) && hls.levels.length > 1) {
+          const lvlIdx = hls.levels.findIndex(l => Number(l.height) === Number(pinnedHeight));
+          if (lvlIdx !== -1) {
+            hls.currentLevel = lvlIdx;
+          }
+        }
         const targetSeek = (seekTime !== null && seekTime > 0) ? seekTime : (this.initialTime > 0 ? this.initialTime : null);
         if (targetSeek !== null && targetSeek > 0) {
           this.video.currentTime = targetSeek;
@@ -1498,7 +1527,7 @@ export class NetflixPlayer {
             const cur = this.video?.currentTime || 0;
             this.resolveAndPlay({ seekTime: cur > 1 ? cur : null, bypassCache: true });
           } else {
-            this.switchToIframeFallback();
+            this._handleFatalStreamFailure();
           }
         } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
           this._mediaErrorRetries += 1;
@@ -1510,14 +1539,17 @@ export class NetflixPlayer {
           if (this._mediaErrorRetries <= 4) {
             hls.recoverMediaError();
           } else {
-            this.switchToIframeFallback();
+            this._handleFatalStreamFailure();
           }
         } else {
-          this.switchToIframeFallback();
+          this._handleFatalStreamFailure();
         }
       });
     } else if (isDirectMp4 || this.video.canPlayType('application/vnd.apple.mpegurl')) {
       this.video.src = nativeHttpUrl || playlistUrl;
+      this.video.addEventListener('error', () => {
+        if (!this.isDestroyed) this._handleFatalStreamFailure();
+      }, { once: true });
       this.video.addEventListener('loadedmetadata', () => {
         const targetSeek = (seekTime !== null && seekTime > 0) ? seekTime : (this.initialTime > 0 ? this.initialTime : null);
         if (targetSeek !== null && targetSeek > 0) {
@@ -1752,16 +1784,24 @@ export class NetflixPlayer {
       b.classList.toggle('active', b.dataset.qIdx === key);
     });
 
-    const toAbs = (u) => (u.startsWith('http') ? u : `${this.apiBase}${u.replace(/^\/api/, '')}`);
+    const proxyBase = _resolveStreamProxyBase(this.apiBase);
+    const toAbs = (u) => (u.startsWith('http') ? u : `${proxyBase}${u.replace(/^\/api/, '')}`);
+    const masterHasDetachedAudio = Boolean(
+      this.streamData.master_playlist && this.streamData.master_playlist.includes('#EXT-X-MEDIA:TYPE=AUDIO')
+    );
 
     if (key === 'auto') {
       this.activeQuality = 'auto';
-      // Prefer inline rewritten variant playlist (Blob URL) when 1 variant exists (or master_playlist when multi-variant) to eliminate /api/player/hls roundtrip
-      const singleVariant = (this.qualities && this.qualities.length === 1) ? this.qualities[0] : null;
+      if (this.hls && this._attachedMasterForEmbed === this.embedUrl && Array.isArray(this.hls.levels) && this.hls.levels.length > 1) {
+        this.hls.currentLevel = -1;
+        if (!silent) this.onToast(`Quality: Auto (${topLabel})`);
+        return;
+      }
+      const singleVariant = (!masterHasDetachedAudio && this.qualities && this.qualities.length === 1) ? this.qualities[0] : null;
       const httpUrl = singleVariant?.url ? toAbs(singleVariant.url) : toAbs(this.streamData.master_url);
       const inlineText = singleVariant?.playlist_text || (singleVariant ? '' : this.streamData.master_playlist);
       const targetUrl = (Hls.isSupported() && inlineText) ? (this._createBlobPlaylistUrl(inlineText) || httpUrl) : httpUrl;
-      this.attachHlsSource(targetUrl, seekTime, httpUrl);
+      this.attachHlsSource(targetUrl, seekTime, httpUrl, { isMasterSource: !singleVariant });
       if (!silent) this.onToast(`Quality: Auto (${topLabel})`);
       return;
     }
@@ -1769,6 +1809,29 @@ export class NetflixPlayer {
     const chosen = (this.qualities || [])[Number(key)];
     if (!chosen) return;
     this.activeQuality = Number(chosen.height);
+
+    // When detached #EXT-X-MEDIA audio tracks or multi-level master exist, select level on master playlist so audio is never stripped
+    if (Hls.isSupported() && (masterHasDetachedAudio || (this.qualities && this.qualities.length > 1))) {
+      if (this.hls && this._attachedMasterForEmbed === this.embedUrl && Array.isArray(this.hls.levels) && this.hls.levels.length > 1) {
+        const lvlIdx = this.hls.levels.findIndex(l => Number(l.height) === Number(chosen.height));
+        if (lvlIdx !== -1) {
+          this.hls.currentLevel = lvlIdx;
+          if (!silent) this.onToast(`Quality: ${chosen.label}`);
+          return;
+        }
+      }
+      const masterHttpUrl = toAbs(this.streamData.master_url);
+      const masterTargetUrl = this.streamData.master_playlist
+        ? (this._createBlobPlaylistUrl(this.streamData.master_playlist) || masterHttpUrl)
+        : masterHttpUrl;
+      this.attachHlsSource(masterTargetUrl, seekTime, masterHttpUrl, {
+        pinnedHeight: Number(chosen.height),
+        isMasterSource: true,
+      });
+      if (!silent) this.onToast(`Quality: ${chosen.label}`);
+      return;
+    }
+
     const chosenHttpUrl = toAbs(chosen.url);
     const targetUrl = (Hls.isSupported() && chosen.playlist_text)
       ? (this._createBlobPlaylistUrl(chosen.playlist_text) || chosenHttpUrl)
@@ -1865,9 +1928,10 @@ export class NetflixPlayer {
     if (!sub) return;
 
     try {
+      const proxyBase = _resolveStreamProxyBase(this.apiBase);
       const vttUrl = sub.url.startsWith('http')
         ? sub.url
-        : `${this.apiBase}${sub.url.replace(/^\/api/, '')}`;
+        : `${proxyBase}${sub.url.replace(/^\/api/, '')}`;
       const res = await fetch(vttUrl);
       if (!res.ok) return;
       const text = await res.text();
@@ -1987,9 +2051,10 @@ export class NetflixPlayer {
         while (cursor < total) {
           if (signal.aborted) throw new Error('Download cancelled');
           const idx = cursor++;
+          const proxyBase = _resolveStreamProxyBase(this.apiBase);
           const segUrl = segments[idx].url.startsWith('http')
             ? segments[idx].url
-            : `${this.apiBase}${segments[idx].url.replace(/^\/api/, '')}`;
+            : `${proxyBase}${segments[idx].url.replace(/^\/api/, '')}`;
 
           const r = await fetch(segUrl, { signal });
           if (!r.ok) throw new Error(`Segment ${idx} failed`);
@@ -2282,7 +2347,7 @@ export class NetflixPlayer {
       const sep = this.embedUrl.includes('?') ? '&' : '?';
       const flixSrc = this.embedUrl.includes('autoplay=')
         ? this.embedUrl
-        : `${this.embedUrl}${sep}autoplay=1`;
+        : `${this.embedUrl}${sep}autoplay=1&autoPlay=1`;
       this.container.innerHTML = `
         <iframe
           id="main-stream-iframe"
@@ -2293,6 +2358,21 @@ export class NetflixPlayer {
           allowfullscreen
           scrolling="no"
         ></iframe>
+      `;
+      return;
+    }
+
+    if (
+      !this.embedUrl ||
+      this.embedUrl.includes('onianime.eu/api/anime/proxy') ||
+      /\.m3u8(\?|$)/i.test(this.embedUrl) ||
+      /\.mp4(\?|$)/i.test(this.embedUrl)
+    ) {
+      this.container.innerHTML = `
+        <div class="empty-state" style="padding: 60px 16px; text-align: center;">
+          Stream unavailable on this server.<br/>
+          <span style="font-size:0.8rem;color:var(--text-muted)">Please select another stream server above.</span>
+        </div>
       `;
       return;
     }

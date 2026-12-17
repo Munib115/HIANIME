@@ -203,7 +203,70 @@ def find_munib_db():
     return None
 
 
+def find_haseeb_db():
+    """Locate the independent Server 3 database (haseeb_server.db or compressed haseeb_server.db.gz)."""
+    root_dir = os.path.dirname(PARENT_DIR)
+    candidates = [
+        os.environ.get("HASEEB_DB"),
+        os.path.join(CURRENT_DIR, "haseeb_server.db"),
+        os.path.join(PARENT_DIR, "haseeb_server.db"),
+        os.path.join(root_dir, "haseeb_server.db"),
+        os.path.join(os.getcwd(), "haseeb_server.db"),
+        os.path.join(CURRENT_DIR, "haseeb_server.db.gz"),
+        os.path.join(PARENT_DIR, "haseeb_server.db.gz"),
+        os.path.join(CURRENT_DIR, "api", "haseeb_server.db.gz"),
+        os.path.join(PARENT_DIR, "api", "haseeb_server.db.gz"),
+        os.path.join(os.getcwd(), "api", "haseeb_server.db.gz"),
+        os.path.join(os.getcwd(), "anime_app", "web", "api", "haseeb_server.db.gz"),
+    ]
+    for c in candidates:
+        if c and os.path.exists(c):
+            return os.path.abspath(c)
+    return None
+
+
 _INITIALIZED_MUNIB_DB = None
+_INITIALIZED_HASEEB_DB = None
+_DB_STAGE_LOCK = _threading.Lock()
+
+
+def _stage_sqlite_file(source: str, filename: str) -> str:
+    """Return local writable .db directly, or atomically stage .gz/.db into serverless /tmp."""
+    is_gz = source.endswith(".gz")
+    is_vercel = bool(os.environ.get("VERCEL") or os.environ.get("AWS_LAMBDA_FUNCTION_NAME"))
+    if not is_gz and not is_vercel:
+        return source
+
+    import gzip
+    import shutil
+    import tempfile
+
+    tmp_dir = "/tmp" if is_vercel else tempfile.gettempdir()
+    os.makedirs(tmp_dir, exist_ok=True)
+    tmp_db = os.path.join(tmp_dir, filename)
+
+    with _DB_STAGE_LOCK:
+        need_stage = not os.path.exists(tmp_db) or os.path.getsize(tmp_db) == 0
+        if not need_stage and not is_gz and os.path.getsize(tmp_db) != os.path.getsize(source):
+            need_stage = True
+        if need_stage:
+            part_path = f"{tmp_db}.{os.getpid()}.part"
+            try:
+                if is_gz:
+                    with gzip.open(source, "rb") as f_in, open(part_path, "wb") as f_out:
+                        shutil.copyfileobj(f_in, f_out)
+                else:
+                    shutil.copyfile(source, part_path)
+                os.replace(part_path, tmp_db)
+            except Exception:
+                if os.path.exists(part_path):
+                    try:
+                        os.unlink(part_path)
+                    except Exception:
+                        pass
+                raise
+    return tmp_db
+
 
 def get_munib_db_path():
     global _INITIALIZED_MUNIB_DB
@@ -214,46 +277,46 @@ def get_munib_db_path():
     if not source or not os.path.exists(source):
         return None
 
-    if source.endswith(".gz"):
-        import gzip
-        import shutil
-        import tempfile
-        tmp_dir = "/tmp" if (os.environ.get("VERCEL") or os.path.exists("/tmp")) else tempfile.gettempdir()
-        tmp_db = os.path.join(tmp_dir, "munib_server.db")
-        try:
-            if not os.path.exists(tmp_db) or os.path.getsize(tmp_db) == 0:
-                with gzip.open(source, "rb") as f_in, open(tmp_db, "wb") as f_out:
-                    shutil.copyfileobj(f_in, f_out)
-            if os.path.exists(tmp_db) and os.path.getsize(tmp_db) > 0:
-                _INITIALIZED_MUNIB_DB = tmp_db
-                return _INITIALIZED_MUNIB_DB
-        except Exception:
-            return None
-
-    if os.environ.get("VERCEL") or os.path.exists("/tmp"):
-        tmp_db = "/tmp/munib_server.db"
-        try:
-            if not os.path.exists(tmp_db) or os.path.getsize(tmp_db) != os.path.getsize(source):
-                import shutil
-                shutil.copyfile(source, tmp_db)
-            if os.path.exists(tmp_db) and os.path.getsize(tmp_db) > 0:
-                _INITIALIZED_MUNIB_DB = tmp_db
-                return _INITIALIZED_MUNIB_DB
-        except Exception:
-            pass
-
-    _INITIALIZED_MUNIB_DB = source
-    return source
+    try:
+        staged = _stage_sqlite_file(source, "munib_server.db")
+        if staged and os.path.exists(staged) and os.path.getsize(staged) > 0:
+            _INITIALIZED_MUNIB_DB = staged
+            return _INITIALIZED_MUNIB_DB
+    except Exception:
+        if not source.endswith(".gz"):
+            _INITIALIZED_MUNIB_DB = source
+            return source
+        return None
+    return None
 
 
-def munib_db():
-    path = get_munib_db_path()
-    if not path or not os.path.exists(path):
+def get_haseeb_db_path():
+    global _INITIALIZED_HASEEB_DB
+    if _INITIALIZED_HASEEB_DB and os.path.exists(_INITIALIZED_HASEEB_DB):
+        return _INITIALIZED_HASEEB_DB
+
+    source = find_haseeb_db()
+    if not source or not os.path.exists(source):
         return None
 
+    try:
+        staged = _stage_sqlite_file(source, "haseeb_server.db")
+        if staged and os.path.exists(staged) and os.path.getsize(staged) > 0:
+            _INITIALIZED_HASEEB_DB = staged
+            return _INITIALIZED_HASEEB_DB
+    except Exception:
+        if not source.endswith(".gz"):
+            _INITIALIZED_HASEEB_DB = source
+            return source
+        return None
+    return None
+
+
+def _open_sqlite_ro(path: str, timeout: int = 15):
+    """Open SQLite safely on local disk or serverless /var/task (/tmp)."""
     if path.startswith("/tmp"):
         try:
-            conn = sqlite3.connect(path, timeout=10, check_same_thread=False)
+            conn = sqlite3.connect(path, timeout=timeout, check_same_thread=False)
             conn.row_factory = sqlite3.Row
             return conn
         except Exception:
@@ -263,28 +326,61 @@ def munib_db():
     if not norm_path.startswith("/"):
         norm_path = "/" + norm_path
 
+    if os.environ.get("VERCEL") or os.environ.get("AWS_LAMBDA_FUNCTION_NAME"):
+        try:
+            conn = sqlite3.connect(f"file://{norm_path}?mode=ro&immutable=1", uri=True, timeout=timeout, check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            return conn
+        except Exception:
+            pass
+
     try:
-        conn = sqlite3.connect(f"file://{norm_path}?mode=ro&immutable=1", uri=True, timeout=10, check_same_thread=False)
+        conn = sqlite3.connect(f"file://{norm_path}?mode=ro", uri=True, timeout=timeout, check_same_thread=False)
         conn.row_factory = sqlite3.Row
         return conn
     except Exception:
         pass
 
-    try:
-        conn = sqlite3.connect(f"file://{norm_path}?mode=ro", uri=True, timeout=10, check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-        return conn
-    except Exception:
-        pass
-
-    conn = sqlite3.connect(path, timeout=10, check_same_thread=False)
+    conn = sqlite3.connect(path, timeout=timeout, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+def munib_db():
+    path = get_munib_db_path()
+    if not path or not os.path.exists(path):
+        return None
+    return _open_sqlite_ro(path, timeout=10)
 
 
 def munib_rows(sql, params=()):
     """Query the independent munib_server.db without mixing into hianime.db."""
     conn = munib_db()
+    if not conn:
+        return []
+    try:
+        cur = conn.cursor()
+        cur.execute(sql, params)
+        return [dict(r) for r in cur.fetchall()]
+    except Exception:
+        return []
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def haseeb_db():
+    path = get_haseeb_db_path()
+    if not path or not os.path.exists(path):
+        return None
+    return _open_sqlite_ro(path, timeout=10)
+
+
+def haseeb_rows(sql, params=()):
+    """Query the independent haseeb_server.db without mixing into hianime.db or munib_server.db."""
+    conn = haseeb_db()
     if not conn:
         return []
     try:
@@ -444,74 +540,21 @@ def get_db_path():
     if not source or not os.path.exists(source):
         raise HTTPException(status_code=500, detail="Database file not found on server")
 
-    if source.endswith(".gz"):
-        import gzip
-        import shutil
-        import tempfile
-        tmp_dir = "/tmp" if (os.environ.get("VERCEL") or os.path.exists("/tmp")) else tempfile.gettempdir()
-        tmp_db = os.path.join(tmp_dir, "hianime.db")
-        try:
-            if not os.path.exists(tmp_db) or os.path.getsize(tmp_db) == 0:
-                with gzip.open(source, "rb") as f_in, open(tmp_db, "wb") as f_out:
-                    shutil.copyfileobj(f_in, f_out)
-            if os.path.exists(tmp_db) and os.path.getsize(tmp_db) > 0:
-                _INITIALIZED_DB = tmp_db
-                return _INITIALIZED_DB
-        except Exception as e:
+    try:
+        staged = _stage_sqlite_file(source, "hianime.db")
+        if staged and os.path.exists(staged) and os.path.getsize(staged) > 0:
+            _INITIALIZED_DB = staged
+            return _INITIALIZED_DB
+    except Exception as e:
+        if source.endswith(".gz"):
             raise HTTPException(status_code=500, detail=f"Failed to decompress DB: {e}")
-
-    # In serverless read-only environments (e.g. Vercel / AWS Lambda), copy DB to /tmp
-    # to guarantee fully concurrent read/write locks, -shm/-wal handling, and zero disk errors
-    if os.environ.get("VERCEL") or os.path.exists("/tmp"):
-        tmp_db = "/tmp/hianime.db"
-        try:
-            if not os.path.exists(tmp_db) or os.path.getsize(tmp_db) != os.path.getsize(source):
-                import shutil
-                shutil.copyfile(source, tmp_db)
-            if os.path.exists(tmp_db) and os.path.getsize(tmp_db) > 0:
-                _INITIALIZED_DB = tmp_db
-                return _INITIALIZED_DB
-        except Exception:
-            pass
 
     _INITIALIZED_DB = source
     return source
 
 
 def db():
-    path = get_db_path()
-
-    # If DB is in /tmp, direct connection has full local filesystem support
-    if path.startswith("/tmp"):
-        try:
-            conn = sqlite3.connect(path, timeout=15, check_same_thread=False)
-            conn.row_factory = sqlite3.Row
-            return conn
-        except Exception:
-            pass
-
-    norm_path = os.path.abspath(path).replace("\\", "/")
-    if not norm_path.startswith("/"):
-        norm_path = "/" + norm_path
-
-    # On read-only media like /var/task, immutable=1 completely disables WAL/SHM file locking
-    try:
-        conn = sqlite3.connect(f"file://{norm_path}?mode=ro&immutable=1", uri=True, timeout=15, check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-        return conn
-    except Exception:
-        pass
-
-    try:
-        conn = sqlite3.connect(f"file://{norm_path}?mode=ro", uri=True, timeout=15, check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-        return conn
-    except Exception:
-        pass
-
-    conn = sqlite3.connect(path, timeout=15, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    return conn
+    return _open_sqlite_ro(get_db_path(), timeout=15)
 
 
 def rows(sql, params=()):
@@ -536,17 +579,44 @@ def one(sql, params=()):
 
 
 def audio_flags(anime_ids):
-    """Return {anime_id: {'sub': bool, 'dub': bool}} for card badges."""
+    """Return {anime_id: {'sub': bool, 'dub': bool}} across strictly ZokoAnime + Munib Server."""
     if not anime_ids:
         return {}
-    q = ",".join("?" * len(anime_ids))
-    out = {i: {"sub": False, "dub": False} for i in anime_ids}
-    for r in rows(f"SELECT DISTINCT anime_id, type FROM streams WHERE anime_id IN ({q})", anime_ids):
-        if r["type"] in ("sub", "dub"):
-            out[r["anime_id"]][r["type"]] = True
-    for r in munib_rows(f"SELECT DISTINCT anime_id, type FROM streams WHERE anime_id IN ({q})", anime_ids):
+    clean_ids = [int(i) for i in anime_ids if i is not None]
+    q = ",".join("?" * len(clean_ids))
+    out = {i: {"sub": False, "dub": False} for i in clean_ids}
+    for r in rows(f"SELECT DISTINCT anime_id, type FROM streams WHERE anime_id IN ({q}) AND (server_name = 'ZokoAnime' OR provider LIKE '%zokoanime%')", clean_ids):
         if r["type"] in ("sub", "dub") and r["anime_id"] in out:
             out[r["anime_id"]][r["type"]] = True
+    for r in munib_rows(f"SELECT DISTINCT anime_id, type FROM streams WHERE anime_id IN ({q}) AND server_name = 'Munib Server'", clean_ids):
+        if r["type"] in ("sub", "dub") and r["anime_id"] in out:
+            out[r["anime_id"]][r["type"]] = True
+    for r in haseeb_rows(f"SELECT DISTINCT anime_id, type FROM streams WHERE anime_id IN ({q}) AND server_name = 'Haseeb'", clean_ids):
+        if r["type"] in ("sub", "dub") and r["anime_id"] in out:
+            out[r["anime_id"]][r["type"]] = True
+    # Also cross-check shared anilist_id for any entries not aligned by primary anime_id
+    al_map = {}
+    for r in rows(f"SELECT anime_id, anilist_id FROM anime WHERE anime_id IN ({q}) AND anilist_id > 0", clean_ids):
+        al_map[int(r["anilist_id"])] = int(r["anime_id"])
+    for r in munib_rows(f"SELECT anime_id, anilist_id FROM anime WHERE anime_id IN ({q}) AND anilist_id > 0", clean_ids):
+        al_i = int(r["anilist_id"])
+        if al_i not in al_map:
+            al_map[al_i] = int(r["anime_id"])
+    for r in haseeb_rows(f"SELECT anime_id, anilist_id FROM anime WHERE anime_id IN ({q}) AND anilist_id > 0", clean_ids):
+        al_i = int(r["anilist_id"])
+        if al_i not in al_map:
+            al_map[al_i] = int(r["anime_id"])
+    if al_map:
+        aq = ",".join("?" * len(al_map))
+        al_keys = list(al_map.keys())
+        for mr in munib_rows(f"SELECT DISTINCT anilist_id, type FROM streams WHERE anilist_id IN ({aq}) AND server_name = 'Munib Server'", al_keys):
+            aid = al_map.get(int(mr["anilist_id"]))
+            if aid in out and mr["type"] in ("sub", "dub"):
+                out[aid][mr["type"]] = True
+        for hr in haseeb_rows(f"SELECT DISTINCT anilist_id, type FROM streams WHERE anilist_id IN ({aq}) AND server_name = 'Haseeb'", al_keys):
+            aid = al_map.get(int(hr["anilist_id"]))
+            if aid in out and hr["type"] in ("sub", "dub"):
+                out[aid][hr["type"]] = True
     return out
 
 
@@ -753,20 +823,26 @@ _DUB_IDS_CACHE: Optional[tuple[float, set[int]]] = None
 
 
 def _get_dub_anime_ids() -> set[int]:
-    """Return cached set of anime_id values that have English Dub streams across both servers."""
+    """Return cached set of anime_id values that have English Dub streams across ZokoAnime + Munib Server."""
     global _DUB_IDS_CACHE
     now = _time.time()
     if _DUB_IDS_CACHE and (now - _DUB_IDS_CACHE[0]) < 1800:
         return _DUB_IDS_CACHE[1]
     dub_ids: set[int] = set()
     try:
-        for r in rows("SELECT DISTINCT anime_id FROM streams WHERE type = 'dub' AND server_name != 'HD-1'"):
+        for r in rows("SELECT DISTINCT anime_id FROM streams WHERE type = 'dub' AND (server_name = 'ZokoAnime' OR provider LIKE '%zokoanime%')"):
             if r.get("anime_id") is not None:
                 dub_ids.add(int(r["anime_id"]))
     except Exception:
         pass
     try:
-        for r in munib_rows("SELECT DISTINCT anime_id FROM streams WHERE type = 'dub'"):
+        for r in munib_rows("SELECT DISTINCT anime_id FROM streams WHERE type = 'dub' AND server_name = 'Munib Server'"):
+            if r.get("anime_id") is not None:
+                dub_ids.add(int(r["anime_id"]))
+    except Exception:
+        pass
+    try:
+        for r in haseeb_rows("SELECT DISTINCT anime_id FROM streams WHERE type = 'dub' AND server_name = 'Haseeb'"):
             if r.get("anime_id") is not None:
                 dub_ids.add(int(r["anime_id"]))
     except Exception:
@@ -849,11 +925,14 @@ def debug_db():
 def stats():
     m_streams = munib_rows("SELECT COUNT(*) AS n FROM streams")
     munib_stream_count = m_streams[0]["n"] if m_streams else 0
+    h_streams = haseeb_rows("SELECT COUNT(*) AS n FROM streams")
+    haseeb_stream_count = h_streams[0]["n"] if h_streams else 0
     return {
         "anime": one("SELECT COUNT(*) n FROM anime")["n"],
         "episodes": one("SELECT COUNT(*) n FROM episodes")["n"],
-        "streams": one("SELECT COUNT(*) n FROM streams")["n"] + munib_stream_count,
+        "streams": one("SELECT COUNT(*) n FROM streams")["n"] + munib_stream_count + haseeb_stream_count,
         "munib_streams": munib_stream_count,
+        "haseeb_streams": haseeb_stream_count,
     }
 
 
@@ -935,15 +1014,131 @@ MUNIB_CARD_COLS = """anime_id, title, title_english, title_romaji, type, status,
 def clean_youtube_trailer_id(raw_id: str):
     if not raw_id:
         return None
-    m = re.search(r"[a-zA-Z0-9_-]{11}", str(raw_id))
+    s = str(raw_id).strip()
+    m_embed = re.search(r"(?:embed/|v=|youtu\.be/)([a-zA-Z0-9_-]{11})", s)
+    if m_embed:
+        return m_embed.group(1)
+    m = re.search(r"^[a-zA-Z0-9_-]{11}$", s) or re.search(r"[a-zA-Z0-9_-]{11}", s)
     return m.group(0) if m else None
 
 
-def resolve_trailer_id(anilist_id=None, title=None):
+def _lookup_cached_trailer(anime_id: int, anilist_id=None):
+    try:
+        t_row = one("SELECT trailer_id, site FROM anime_trailers WHERE anime_id = ?", (anime_id,))
+        if t_row and t_row.get("trailer_id"):
+            cid = clean_youtube_trailer_id(t_row["trailer_id"])
+            if cid:
+                return cid, (t_row.get("site") or "youtube")
+    except Exception:
+        pass
+    try:
+        m_rows_t = munib_rows("SELECT trailer_id, site FROM anime_trailers WHERE anime_id = ?", (anime_id,))
+        if m_rows_t and m_rows_t[0].get("trailer_id"):
+            cid = clean_youtube_trailer_id(m_rows_t[0]["trailer_id"])
+            if cid:
+                return cid, (m_rows_t[0].get("site") or "youtube")
+    except Exception:
+        pass
+    if anilist_id:
+        try:
+            t_al = one("""
+                SELECT t.trailer_id, t.site
+                FROM anime_trailers t
+                JOIN anime a ON a.anime_id = t.anime_id
+                WHERE a.anilist_id = ? AND t.trailer_id IS NOT NULL AND t.trailer_id != ''
+                LIMIT 1
+            """, (int(anilist_id),))
+            if t_al and t_al.get("trailer_id"):
+                cid = clean_youtube_trailer_id(t_al["trailer_id"])
+                if cid:
+                    return cid, (t_al.get("site") or "youtube")
+        except Exception:
+            pass
+        try:
+            m_al = munib_rows("""
+                SELECT t.trailer_id, t.site
+                FROM anime_trailers t
+                JOIN anime a ON a.anime_id = t.anime_id
+                WHERE a.anilist_id = ? AND t.trailer_id IS NOT NULL AND t.trailer_id != ''
+                LIMIT 1
+            """, (int(anilist_id),))
+            if m_al and m_al[0].get("trailer_id"):
+                cid = clean_youtube_trailer_id(m_al[0]["trailer_id"])
+                if cid:
+                    return cid, (m_al[0].get("site") or "youtube")
+        except Exception:
+            pass
+    return None, None
+
+
+def _search_youtube_innertube_trailer(query_title: str):
+    """Search YouTube Innertube and score candidates to prefer official anime PVs and reject live-action/reactions."""
+    if not query_title:
+        return None
+    try:
+        yt_url = "https://www.youtube.com/youtubei/v1/search?prettyPrint=false"
+        r = _requests.post(
+            yt_url,
+            json={
+                "context": {"client": {"clientName": "WEB", "clientVersion": "2.20241114.01.00", "hl": "en", "gl": "US"}},
+                "query": f"{query_title} official anime trailer PV"
+            },
+            timeout=4.5
+        )
+        if r.status_code == 200:
+            data = r.json()
+            cands = []
+            stack = [data]
+            while stack and len(cands) < 12:
+                cur = stack.pop()
+                if isinstance(cur, dict):
+                    if "videoRenderer" in cur:
+                        vr = cur["videoRenderer"]
+                        vid = str(vr.get("videoId") or "").strip()
+                        title_t = "".join(t.get("text", "") for t in ((vr.get("title") or {}).get("runs") or [])).strip()
+                        chan_t = "".join(t.get("text", "") for t in ((vr.get("ownerText") or {}).get("runs") or [])).strip()
+                        if len(vid) == 11:
+                            cands.append((vid, title_t, chan_t))
+                    else:
+                        stack.extend(cur.values())
+                elif isinstance(cur, list):
+                    stack.extend(reversed(cur))
+
+            if cands:
+                q_low = query_title.lower()
+                scored = []
+                for idx, (vid, v_title, v_chan) in enumerate(cands):
+                    low = f"{v_title} {v_chan}".lower()
+                    score = max(0, 10 - idx)
+                    if any(bad in low for bad in ("live action", "live-action", "reaction", "explained", "review", "parody", "full episode", "amv")):
+                        score -= 50
+                    if "netflix" in low and "anime" not in low and "netflix" not in q_low:
+                        score -= 45
+                    if any(ch in low for ch in ("crunchyroll", "toei", "aniplex", "kadokawa", "toho", "muse asia", "ani-one", "netflix anime", "viz media", "bandai")):
+                        score += 25
+                    if any(tok in v_title.lower() for tok in ("official trailer", "teaser", "pv", "anime")):
+                        score += 12
+                    if q_low[:8] in v_title.lower():
+                        score += 8
+                    scored.append((score, vid))
+                scored.sort(key=lambda x: x[0], reverse=True)
+                if scored[0][0] > 0:
+                    return scored[0][1]
+    except Exception:
+        pass
+    return None
+
+
+def resolve_trailer_id(anilist_id=None, title=None, alt_titles=None):
+    candidate_titles = []
+    for t in ([title] + (list(alt_titles) if alt_titles else [])):
+        if t and str(t).strip() and str(t).strip() not in candidate_titles:
+            candidate_titles.append(str(t).strip())
+
     if anilist_id:
         try:
             q = "query ($id: Int) { Media(id: $id, type: ANIME) { trailer { id site } } }"
-            r = _requests.post("https://graphql.anilist.co", json={"query": q, "variables": {"id": int(anilist_id)}}, timeout=4)
+            r = _requests.post("https://graphql.anilist.co", json={"query": q, "variables": {"id": int(anilist_id)}}, timeout=3)
             if r.status_code == 200:
                 tr = r.json().get("data", {}).get("Media", {}).get("trailer")
                 if tr and tr.get("site") == "youtube" and tr.get("id"):
@@ -953,27 +1148,21 @@ def resolve_trailer_id(anilist_id=None, title=None):
         except Exception:
             pass
 
-    if title:
-        try:
-            q = "query ($search: String) { Media(search: $search, type: ANIME) { trailer { id site } } }"
-            r = _requests.post("https://graphql.anilist.co", json={"query": q, "variables": {"search": title}}, timeout=4)
-            if r.status_code == 200:
-                tr = r.json().get("data", {}).get("Media", {}).get("trailer")
-                if tr and tr.get("site") == "youtube" and tr.get("id"):
-                    cid = clean_youtube_trailer_id(tr["id"])
-                    if cid:
-                        return cid
-        except Exception:
-            pass
+    # Fast YouTube InnerTube API search (946-byte field-filtered JSON, ~200ms)
+    for cand in candidate_titles[:2]:
+        cid = _search_youtube_innertube_trailer(cand)
+        if cid:
+            return cid
 
-    if title:
+    for cand in candidate_titles[:2]:
         try:
-            enc = urllib.parse.quote(title)
-            r = _requests.get(f"https://api.jikan.moe/v4/anime?q={enc}&limit=1", timeout=4)
+            enc = urllib.parse.quote(cand)
+            r = _requests.get(f"https://api.jikan.moe/v4/anime?q={enc}&limit=1", timeout=3.5)
             if r.status_code == 200:
                 d = r.json().get("data", [])
                 if d and isinstance(d, list) and len(d) > 0:
-                    yt_id = d[0].get("trailer", {}).get("youtube_id")
+                    tr_obj = d[0].get("trailer") or {}
+                    yt_id = tr_obj.get("youtube_id") or tr_obj.get("embed_url") or tr_obj.get("url")
                     if yt_id:
                         cid = clean_youtube_trailer_id(yt_id)
                         if cid:
@@ -981,21 +1170,22 @@ def resolve_trailer_id(anilist_id=None, title=None):
         except Exception:
             pass
 
-    if title:
+    for cand in candidate_titles[:1]:
         try:
-            enc = urllib.parse.quote(f"{title} official anime trailer")
+            enc = urllib.parse.quote(f"{cand} official anime trailer")
             headers = {
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-                "Accept-Language": "en-US,en;q=0.9"
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+                "Accept-Language": "en-US,en;q=0.9",
+                "Cookie": "SOCS=CAESEwgDEgk0ODE3Nzk3MjQaAmVuIAEaBgiA_LyaBg"
             }
-            r = _requests.get(f"https://www.youtube.com/results?search_query={enc}", headers=headers, timeout=4)
+            r = _requests.get(f"https://www.youtube.com/results?search_query={enc}", headers=headers, timeout=3.5)
             if r.status_code == 200:
-                matches = re.findall(r"/watch\?v=([a-zA-Z0-9_-]{11})", r.text)
-                if matches:
-                    return matches[0]
                 json_matches = re.findall(r'"videoId":"([a-zA-Z0-9_-]{11})"', r.text)
                 if json_matches:
                     return json_matches[0]
+                matches = re.findall(r"/watch\?v=([a-zA-Z0-9_-]{11})", r.text)
+                if matches:
+                    return matches[0]
         except Exception:
             pass
 
@@ -1015,6 +1205,10 @@ def anime_detail(anime_ident: str):
         a["seasons"] = []
         a.update(audio_flags([anime_id]).get(anime_id, {"sub": True, "dub": False}))
         a["slug"] = get_anime_slug(anime_id, a.get("title_english") or a.get("title") or "")
+        tid, tsite = _lookup_cached_trailer(anime_id, a.get("anilist_id"))
+        if tid:
+            a["trailer_id"] = tid
+            a["trailer_site"] = tsite or "youtube"
         return a
     a["poster"] = a.get("poster_large") or a.get("poster_url")
     a["seasons"] = rows("""
@@ -1027,13 +1221,10 @@ def anime_detail(anime_ident: str):
         s["season_slug"] = get_anime_slug(s["season_anime_id"], s.get("season_name") or "")
     a.update(audio_flags([anime_id]).get(anime_id, {}))
     a["slug"] = get_anime_slug(anime_id, a.get("title_english") or a.get("title") or "")
-    try:
-        t_row = one("SELECT trailer_id, site FROM anime_trailers WHERE anime_id = ?", (anime_id,))
-        if t_row and t_row.get("trailer_id"):
-            a["trailer_id"] = clean_youtube_trailer_id(t_row["trailer_id"])
-            a["trailer_site"] = t_row.get("site") or "youtube"
-    except Exception:
-        pass
+    tid, tsite = _lookup_cached_trailer(anime_id, a.get("anilist_id"))
+    if tid:
+        a["trailer_id"] = tid
+        a["trailer_site"] = tsite or "youtube"
     a.pop("seasons_json", None)
     return a
 
@@ -1042,51 +1233,52 @@ def anime_detail(anime_ident: str):
 @router.get("/anime/{anime_ident}/trailer")
 def anime_trailer(anime_ident: str):
     anime_id = _resolve_anime_id(anime_ident)
-    # 1. Check local anime_trailers table
-    try:
-        t_row = one("SELECT trailer_id, site FROM anime_trailers WHERE anime_id = ?", (anime_id,))
-        if t_row and t_row.get("trailer_id"):
-            tid = clean_youtube_trailer_id(t_row["trailer_id"])
-            if tid:
-                return {
-                    "ok": True,
-                    "anime_id": anime_id,
-                    "trailer_id": tid,
-                    "site": t_row.get("site") or "youtube",
-                    "embed_url": f"https://www.youtube.com/embed/{tid}?autoplay=1&playsinline=1&rel=0&modestbranding=1"
-                }
-    except Exception:
-        pass
-
-    # 2. Get anime record
-    a = one("SELECT anime_id, title, title_english, anilist_id FROM anime WHERE anime_id = ?", (anime_id,))
+    # 1. Get anime record from either Server 1 (hianime.db) or Server 2 (munib_server.db)
+    a = one("SELECT anime_id, title, title_english, title_romaji, anilist_id FROM anime WHERE anime_id = ?", (anime_id,))
+    is_munib_only = False
     if not a:
-        m_list = munib_rows("SELECT anime_id, title, title_english, anilist_id FROM anime WHERE anime_id = ?", (anime_id,))
+        m_list = munib_rows("SELECT anime_id, title, title_english, title_romaji, anilist_id FROM anime WHERE anime_id = ?", (anime_id,))
         a = m_list[0] if m_list else None
+        is_munib_only = True
+
+    # 2. Check cached anime_trailers across both DBs (and by anilist_id)
+    tid, tsite = _lookup_cached_trailer(anime_id, a.get("anilist_id") if a else None)
+    if tid:
+        return {
+            "ok": True,
+            "anime_id": anime_id,
+            "trailer_id": tid,
+            "site": tsite or "youtube",
+            "embed_url": f"https://www.youtube.com/embed/{tid}?autoplay=1&playsinline=1&rel=0&modestbranding=1"
+        }
+
     if not a:
         raise HTTPException(404, "Anime not found")
 
     anilist_id = a.get("anilist_id")
     title = a.get("title_english") or a.get("title")
+    alt_titles = [a.get("title"), a.get("title_romaji")]
 
-    # 3. Dynamic multi-source resolution
-    tid = resolve_trailer_id(anilist_id, title)
+    # 3. Dynamic multi-source resolution (AniList + YouTube InnerTube + Jikan + YouTube Web)
+    tid = resolve_trailer_id(anilist_id, title, alt_titles=alt_titles)
     if tid:
         try:
-            conn = db()
-            cur = conn.cursor()
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS anime_trailers (
-                    anime_id INTEGER PRIMARY KEY,
-                    trailer_id TEXT,
-                    site TEXT DEFAULT 'youtube',
-                    source TEXT,
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                )
-            """)
-            cur.execute("INSERT OR REPLACE INTO anime_trailers (anime_id, trailer_id, site, source) VALUES (?, ?, 'youtube', 'auto')", (anime_id, tid))
-            conn.commit()
-            conn.close()
+            target_db_fn = munib_db if is_munib_only else db
+            conn = target_db_fn()
+            if conn:
+                cur = conn.cursor()
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS anime_trailers (
+                        anime_id INTEGER PRIMARY KEY,
+                        trailer_id TEXT,
+                        site TEXT DEFAULT 'youtube',
+                        source TEXT,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                """)
+                cur.execute("INSERT OR REPLACE INTO anime_trailers (anime_id, trailer_id, site, source) VALUES (?, ?, 'youtube', 'auto')", (anime_id, tid))
+                conn.commit()
+                conn.close()
         except Exception:
             pass
 
@@ -1114,21 +1306,30 @@ def anime_episodes(anime_ident: str):
         GROUP BY e.id
         ORDER BY e.episode_number
     """, (anime_id,))
-    # Merge sub/dub availability from independent Munib Server DB (munib_server.db)
+    # Merge sub/dub availability from independent Munib Server DB (munib_server.db) & Haseeb Server DB (haseeb_server.db)
     munib_ep_flags = {}
     for mr in munib_rows("SELECT episode_number, type FROM streams WHERE anime_id = ?", (anime_id,)):
         ep_no = mr.get("episode_number")
         st = mr.get("type")
         if ep_no is not None and st in ("sub", "dub"):
             munib_ep_flags.setdefault(ep_no, {"sub": 0, "dub": 0})[st] = 1
+    haseeb_ep_flags = {}
+    for hr in haseeb_rows("SELECT episode_number, type FROM streams WHERE anime_id = ?", (anime_id,)):
+        ep_no = hr.get("episode_number")
+        st = hr.get("type")
+        if ep_no is not None and st in ("sub", "dub"):
+            haseeb_ep_flags.setdefault(ep_no, {"sub": 0, "dub": 0})[st] = 1
     if not eps:
-        # Fallback to episodes stored directly in munib_server.db (e.g. Hentai & Munib-exclusive titles)
+        # Fallback to episodes stored directly in munib_server.db or haseeb_server.db (e.g. exclusive titles)
         m_eps = munib_rows(
+            "SELECT episode_id, episode_number, title FROM episodes WHERE anime_id = ? ORDER BY episode_number",
+            (anime_id,),
+        ) or haseeb_rows(
             "SELECT episode_id, episode_number, title FROM episodes WHERE anime_id = ? ORDER BY episode_number",
             (anime_id,),
         )
         for me in m_eps:
-            mf = munib_ep_flags.get(me["episode_number"], {"sub": 1, "dub": 0})
+            mf = munib_ep_flags.get(me["episode_number"], haseeb_ep_flags.get(me["episode_number"], {"sub": 1, "dub": 0}))
             eps.append({
                 "episode_id": me["episode_id"],
                 "episode_number": me["episode_number"],
@@ -1143,92 +1344,227 @@ def anime_episodes(anime_ident: str):
         if mf:
             ep["sub"] = max(ep.get("sub") or 0, mf["sub"])
             ep["dub"] = max(ep.get("dub") or 0, mf["dub"])
+        hf = haseeb_ep_flags.get(ep["episode_number"])
+        if hf:
+            ep["sub"] = max(ep.get("sub") or 0, hf["sub"])
+            ep["dub"] = max(ep.get("dub") or 0, hf["dub"])
     return {"anime_id": anime_id, "episodes": eps}
 
 
 @router.get("/episode/{episode_id}/streams")
 def episode_streams(episode_id: str, anime_id: Optional[int] = None):
-    sql = "SELECT type, server_name, provider, embed_url FROM streams WHERE episode_id = ? AND server_name != 'HD-1' AND provider NOT LIKE '%megaplay%'"
+    """Return streams strictly for the two active servers: ZokoAnime + Munib Server (symmetric cross-DB lookup)."""
+    # 1. Server 1: ZokoAnime (from hianime.db)
+    sql = "SELECT type, 'ZokoAnime' AS server_name, provider, embed_url FROM streams WHERE episode_id = ? AND (server_name = 'ZokoAnime' OR provider LIKE '%zokoanime%')"
     params = [episode_id]
     if anime_id is not None:
         sql += " AND anime_id = ?"
         params.append(anime_id)
-    data = rows(sql + " ORDER BY type, CASE WHEN server_name = 'ZokoAnime' THEN 0 ELSE 1 END, server_name", params)
+    zoko_data = rows(sql + " ORDER BY type", params)
 
-    # Query Server 2 ("Munib Server") from its independent munib_server.db
-    munib_data = munib_rows(
-        "SELECT type, server_name, provider, embed_url FROM streams WHERE episode_id = ?",
-        (episode_id,),
+    # Resolve canonical (anime_id, ep_no, anilist_id) across whichever DB holds this episode
+    a_id = anime_id
+    ep_no = None
+    al_id = None
+    ep_row = one(
+        "SELECT anime_id, episode_number FROM episodes WHERE episode_id = ?" + (" AND anime_id = ?" if anime_id is not None else ""),
+        (episode_id, anime_id) if anime_id is not None else (episode_id,),
     )
-    if not munib_data:
-        # Fallback match by (anime_id, episode_number) or (anilist_id, episode_number)
-        ep_row = one(
-            "SELECT anime_id, episode_number FROM episodes WHERE episode_id = ?" + (" AND anime_id = ?" if anime_id is not None else ""),
+    if ep_row:
+        a_id = a_id or ep_row.get("anime_id")
+        ep_no = ep_row.get("episode_number")
+    else:
+        m_ep_rows = munib_rows(
+            "SELECT anime_id, anilist_id, episode_number FROM episodes WHERE episode_id = ?" + (" AND anime_id = ?" if anime_id is not None else ""),
             (episode_id, anime_id) if anime_id is not None else (episode_id,),
         )
-        if ep_row:
-            a_id = ep_row["anime_id"]
-            ep_no = ep_row["episode_number"]
-            munib_data = munib_rows(
-                "SELECT type, server_name, provider, embed_url FROM streams WHERE anime_id = ? AND episode_number = ?",
+        if m_ep_rows:
+            a_id = a_id or m_ep_rows[0].get("anime_id")
+            al_id = m_ep_rows[0].get("anilist_id")
+            ep_no = m_ep_rows[0].get("episode_number")
+
+    if a_id is not None and not al_id:
+        al_row = one("SELECT anilist_id FROM anime WHERE anime_id = ?", (a_id,))
+        if al_row and al_row.get("anilist_id"):
+            al_id = al_row["anilist_id"]
+        else:
+            m_al = munib_rows("SELECT anilist_id FROM anime WHERE anime_id = ?", (a_id,))
+            if m_al and m_al[0].get("anilist_id"):
+                al_id = m_al[0]["anilist_id"]
+            else:
+                h_al = haseeb_rows("SELECT anilist_id FROM anime WHERE anime_id = ?", (a_id,))
+                if h_al and h_al[0].get("anilist_id"):
+                    al_id = h_al[0]["anilist_id"]
+
+    if not zoko_data and ep_no is not None:
+        if a_id is not None:
+            zoko_data = rows(
+                "SELECT type, 'ZokoAnime' AS server_name, provider, embed_url FROM streams WHERE anime_id = ? AND episode_number = ? AND (server_name = 'ZokoAnime' OR provider LIKE '%zokoanime%') ORDER BY type",
                 (a_id, ep_no),
             )
-            if not munib_data:
-                al_row = one("SELECT anilist_id FROM anime WHERE anime_id = ?", (a_id,))
-                al_id = al_row.get("anilist_id") if al_row else None
-                if al_id:
-                    munib_data = munib_rows(
-                        "SELECT type, server_name, provider, embed_url FROM streams WHERE anilist_id = ? AND episode_number = ?",
-                        (al_id, ep_no),
-                    )
-                    # Live fallback to reanime.to flix API whenever Munib Server DB has no entry for this episode
-                    if not munib_data and ep_no is not None:
-                        try:
-                            fr = _STREAM_SESSION.get(
-                                f"https://reanime.to/api/flix/{al_id}/{ep_no}",
-                                headers={"User-Agent": _STREAM_HEADERS["User-Agent"], "Referer": "https://reanime.to/home"},
-                                timeout=1.5,
-                            )
-                            if fr.status_code == 200:
-                                fjson = fr.json()
-                                if fjson.get("success") and fjson.get("servers"):
-                                    sub_link, dub_link = None, None
-                                    for srv in fjson["servers"]:
-                                        dtype = (srv.get("dataType") or "").lower()
-                                        dlink = (srv.get("dataLink") or "").strip()
-                                        if not dlink:
-                                            continue
-                                        if dtype == "sub" and not sub_link:
-                                            sub_link = dlink
-                                        elif dtype in ("dub", "s-dub") and not dub_link:
-                                            sep = "&" if "?" in dlink else "?"
-                                            dub_link = f"{dlink}{sep}a=1" if "a=1" not in dlink else dlink
-                                    if sub_link:
-                                        munib_data.append({
-                                            "type": "sub",
-                                            "server_name": "Munib Server",
-                                            "provider": "reanime.to",
-                                            "embed_url": sub_link,
-                                        })
-                                    if dub_link:
-                                        munib_data.append({
-                                            "type": "dub",
-                                            "server_name": "Munib Server",
-                                            "provider": "reanime.to",
-                                            "embed_url": dub_link,
-                                        })
-                        except Exception:
-                            pass
+        if not zoko_data and al_id:
+            h_match = one("SELECT anime_id FROM anime WHERE anilist_id = ? ORDER BY episode_count DESC NULLS LAST LIMIT 1", (int(al_id),))
+            if h_match:
+                zoko_data = rows(
+                    "SELECT type, 'ZokoAnime' AS server_name, provider, embed_url FROM streams WHERE anime_id = ? AND episode_number = ? AND (server_name = 'ZokoAnime' OR provider LIKE '%zokoanime%') ORDER BY type",
+                    (h_match["anime_id"], ep_no),
+                )
 
-    combined = data + munib_data
-    if not combined:
-        # Last-resort fallback to HD-1 / MegaPlay if neither ZokoAnime nor Munib Server has this episode
-        fallback_sql = "SELECT type, server_name, provider, embed_url FROM streams WHERE episode_id = ?"
-        fallback_params = [episode_id]
-        if anime_id is not None:
-            fallback_sql += " AND anime_id = ?"
-            fallback_params.append(anime_id)
-        combined = rows(fallback_sql + " ORDER BY type, server_name", fallback_params)
+    # 2. Server 2: Munib Server (from munib_server.db + live reanime.to fallback)
+    m_sql = "SELECT type, 'Munib Server' AS server_name, provider, embed_url FROM streams WHERE episode_id = ? AND server_name = 'Munib Server'"
+    m_params = [episode_id]
+    if anime_id is not None:
+        m_sql += " AND anime_id = ?"
+        m_params.append(anime_id)
+    munib_data = munib_rows(m_sql, m_params)
+
+    if not munib_data and ep_no is not None:
+        if a_id is not None:
+            munib_data = munib_rows(
+                "SELECT type, 'Munib Server' AS server_name, provider, embed_url FROM streams WHERE anime_id = ? AND episode_number = ? AND server_name = 'Munib Server'",
+                (a_id, ep_no),
+            )
+        if not munib_data and al_id:
+            munib_data = munib_rows(
+                "SELECT type, 'Munib Server' AS server_name, provider, embed_url FROM streams WHERE anilist_id = ? AND episode_number = ? AND server_name = 'Munib Server'",
+                (al_id, ep_no),
+            )
+        if not munib_data and al_id:
+            try:
+                fr = _STREAM_SESSION.get(
+                    f"https://reanime.to/api/flix/{al_id}/{ep_no}",
+                    headers={"User-Agent": _STREAM_HEADERS["User-Agent"], "Referer": "https://reanime.to/home"},
+                    timeout=1.8,
+                )
+                if fr.status_code == 200:
+                    fjson = fr.json()
+                    if fjson.get("success") and fjson.get("servers"):
+                        sub_link, dub_link = None, None
+                        for srv in fjson["servers"]:
+                            dtype = (srv.get("dataType") or "").lower()
+                            dlink = (srv.get("dataLink") or "").strip()
+                            if not dlink:
+                                continue
+                            if dtype == "sub" and not sub_link:
+                                sub_link = dlink
+                            elif dtype in ("dub", "s-dub") and not dub_link:
+                                sep = "&" if "?" in dlink else "?"
+                                dub_link = f"{dlink}{sep}a=1" if "a=1" not in dlink else dlink
+                        if sub_link:
+                            munib_data.append({
+                                "type": "sub",
+                                "server_name": "Munib Server",
+                                "provider": "reanime.to",
+                                "embed_url": sub_link,
+                            })
+                        if dub_link:
+                            munib_data.append({
+                                "type": "dub",
+                                "server_name": "Munib Server",
+                                "provider": "reanime.to",
+                                "embed_url": dub_link,
+                            })
+            except Exception:
+                pass
+
+    # 3. Server 3: Haseeb (from haseeb_server.db + live onianime.eu fallback)
+    h_sql = "SELECT type, 'Haseeb' AS server_name, provider, embed_url FROM streams WHERE episode_id = ? AND server_name = 'Haseeb'"
+    h_params = [episode_id]
+    if anime_id is not None:
+        h_sql += " AND anime_id = ?"
+        h_params.append(anime_id)
+    haseeb_data = haseeb_rows(h_sql, h_params)
+
+    if not haseeb_data and ep_no is not None:
+        if a_id is not None:
+            haseeb_data = haseeb_rows(
+                "SELECT type, 'Haseeb' AS server_name, provider, embed_url FROM streams WHERE anime_id = ? AND episode_number = ? AND server_name = 'Haseeb'",
+                (a_id, ep_no),
+            )
+        if not haseeb_data and al_id:
+            haseeb_data = haseeb_rows(
+                "SELECT type, 'Haseeb' AS server_name, provider, embed_url FROM streams WHERE anilist_id = ? AND episode_number = ? AND server_name = 'Haseeb'",
+                (al_id, ep_no),
+            )
+        if not haseeb_data and (al_id or a_id):
+            try:
+                oni_id = None
+                if al_id:
+                    oni_row = haseeb_rows("SELECT onianime_id FROM anime WHERE anilist_id = ? LIMIT 1", (al_id,))
+                    if oni_row and oni_row[0].get("onianime_id"):
+                        oni_id = oni_row[0]["onianime_id"]
+                if not oni_id and al_id:
+                    c_res = _STREAM_SESSION.get(f"https://onianime.eu/api/catalog?search={al_id}&page=1", timeout=1.8)
+                    if c_res.status_code == 200:
+                        c_json = c_res.json()
+                        for it in c_json.get("animes", []):
+                            if str(it.get("anilist") or it.get("anilistId")) == str(al_id):
+                                oni_id = it.get("id")
+                                break
+                if oni_id:
+                    # Fetch episode list to get valid provider names for sub/dub
+                    _oni_ep_data = None
+                    try:
+                        _oni_ep_resp = _STREAM_SESSION.get(
+                            f"https://onianime.eu/api/anime/{oni_id}/episodes/new",
+                            headers={"User-Agent": _STREAM_HEADERS["User-Agent"], "Referer": "https://onianime.eu/home"},
+                            timeout=2.5,
+                        )
+                        if _oni_ep_resp.status_code == 200:
+                            _oni_ep_data = _oni_ep_resp.json()
+                        elif _oni_ep_resp.status_code >= 500:
+                            oni_id = None
+                    except Exception:
+                        pass
+
+                    _oni_eps = (_oni_ep_data or {}).get("episodes", []) if oni_id else []
+                    if oni_id:
+                        _ep_obj = next((e for e in _oni_eps if int(e.get("ep") or 1) == ep_no), _oni_eps[0] if _oni_eps else {})
+                        _sub_provs = _ep_obj.get("subProviders") or []
+                        _dub_provs = _ep_obj.get("dubProviders") or []
+
+                        for stype in ("sub", "dub"):
+                            _providers_for_type = _sub_provs if stype == "sub" else _dub_provs
+                            _candidate_provs = list(_providers_for_type) + [p for p in ("kaa", "yuki", "animedunya") if p not in _providers_for_type]
+                            _stream_found = False
+                            for _prov in _candidate_provs[:3]:
+                                try:
+                                    pr = _STREAM_SESSION.get(
+                                        f"https://onianime.eu/api/anime/{oni_id}/parts",
+                                        params={"episode": ep_no, "type": stype, "server": _prov},
+                                        headers={"User-Agent": _STREAM_HEADERS["User-Agent"], "Referer": "https://onianime.eu/home"},
+                                        timeout=2.0,
+                                    )
+                                    if pr.status_code == 200:
+                                        pjson = pr.json()
+                                        if pjson.get("sources"):
+                                            src = pjson["sources"][0].get("src")
+                                            if src:
+                                                haseeb_data.append({
+                                                    "type": stype,
+                                                    "server_name": "Haseeb",
+                                                    "provider": _prov,
+                                                    "embed_url": src,
+                                                })
+                                                _stream_found = True
+                                                break
+                                    elif pr.status_code >= 500:
+                                        break
+                                except Exception:
+                                    pass
+                        # Both sub and dub loops run independently
+            except Exception:
+                pass
+
+    combined = []
+    seen_key = set()
+    for s in (zoko_data + munib_data + haseeb_data):
+        k = (s.get("type"), s.get("server_name"))
+        if k in seen_key:
+            continue
+        seen_key.add(k)
+        combined.append(s)
+
     return {
         "sub": [s for s in combined if s["type"] == "sub"],
         "dub": [s for s in combined if s["type"] == "dub"],
@@ -1239,49 +1575,67 @@ def episode_streams(episode_id: str, anime_id: Optional[int] = None):
 def search(q: str = Query(..., min_length=1), limit: int = 30):
     query_str = q.strip()
     like = f"%{query_str}%"
-    
-    # 1. Direct or exact substring match
+    prefix_like = f"{query_str}%"
+
+    # 1. Exact / prefix / substring matches sorted so flagship exact titles always rank #1
     res = rows(f"""
         SELECT {CARD_COLS} FROM anime
         WHERE title LIKE ? OR title_english LIKE ? OR title_romaji LIKE ? OR synonyms LIKE ?
-        ORDER BY anilist_popularity DESC NULLS LAST
+        ORDER BY
+            CASE
+                WHEN lower(title) = lower(?) OR lower(title_english) = lower(?) OR lower(title_romaji) = lower(?) THEN 0
+                WHEN lower(title) LIKE lower(?) OR lower(title_english) LIKE lower(?) THEN 1
+                ELSE 2
+            END,
+            COALESCE(anilist_popularity, 0) DESC,
+            COALESCE(episode_count, 0) DESC
         LIMIT ?
-    """, (like, like, like, like, min(limit, 60)))
-    
+    """, (like, like, like, like, query_str, query_str, query_str, prefix_like, prefix_like, min(limit, 60)))
+
     # 2. Tokenized multi-word search (handles missing colons, hyphens, and multi-word queries)
     clean_words = [w for w in re.sub(r'[:\-_,]+', ' ', query_str).split() if len(w) > 1]
+    seen_ids = {r["anime_id"] for r in res}
+    seen_al = {int(r["anilist_id"]) for r in res if r.get("anilist_id")}
     if len(res) < limit and len(clean_words) > 1:
-        seen = {r["anime_id"] for r in res}
         conds, params = [], []
         for w in clean_words:
             w_like = f"%{w}%"
             conds.append("(title LIKE ? OR title_english LIKE ? OR title_romaji LIKE ? OR synonyms LIKE ?)")
             params.extend([w_like, w_like, w_like, w_like])
-        
+
         multi_sql = f"""
             SELECT {CARD_COLS} FROM anime
             WHERE {" AND ".join(conds)}
-            ORDER BY anilist_popularity DESC NULLS LAST
+            ORDER BY COALESCE(anilist_popularity, 0) DESC, COALESCE(episode_count, 0) DESC
             LIMIT ?
         """
-        more = rows(multi_sql, params + [min(limit, 60)])
-        for r in more:
-            if r["anime_id"] not in seen:
+        for r in rows(multi_sql, params + [min(limit, 60)]):
+            al_v = int(r["anilist_id"]) if r.get("anilist_id") else None
+            if r["anime_id"] not in seen_ids and (not al_v or al_v not in seen_al):
                 res.append(r)
-                seen.add(r["anime_id"])
-                
-    # 3. Also search Munib Server DB for exclusive titles (e.g. Hentai & extra catalog)
-    seen = {r["anime_id"] for r in res}
+                seen_ids.add(r["anime_id"])
+                if al_v:
+                    seen_al.add(al_v)
+
+    # 3. Also search Munib Server DB for exclusive titles without duplicating shared AniList IDs
     m_res = munib_rows(f"""
         SELECT {MUNIB_CARD_COLS} FROM anime
         WHERE title LIKE ? OR title_english LIKE ? OR title_romaji LIKE ? OR japanese_name LIKE ?
-        ORDER BY anilist_popularity DESC NULLS LAST
+        ORDER BY
+            CASE
+                WHEN lower(title) = lower(?) OR lower(title_english) = lower(?) OR lower(title_romaji) = lower(?) THEN 0
+                ELSE 1
+            END,
+            COALESCE(anilist_popularity, 0) DESC
         LIMIT ?
-    """, (like, like, like, like, min(limit, 60)))
+    """, (like, like, like, like, query_str, query_str, query_str, min(limit, 60)))
     for mr in m_res:
-        if mr["anime_id"] not in seen:
+        al_v = int(mr["anilist_id"]) if mr.get("anilist_id") else None
+        if mr["anime_id"] not in seen_ids and (not al_v or al_v not in seen_al):
             res.append(mr)
-            seen.add(mr["anime_id"])
+            seen_ids.add(mr["anime_id"])
+            if al_v:
+                seen_al.add(al_v)
 
     return {"results": with_flags(res[:min(limit, 60)])}
 
@@ -1391,7 +1745,56 @@ def _deobfuscate_payload(blob: str, key: str = "otaku-embed-v1") -> dict:
     return json.loads(urllib.parse.unquote(xored))
 
 
-def _parse_master_variants(master_text: str, master_url: str):
+def _unwrap_onianime_proxy(url: str):
+    """Unwrap onianime.eu/api/anime/proxy?url=...&referer=... into (inner_url, referer)."""
+    if not url:
+        return url, ""
+    parsed = urllib.parse.urlparse(url)
+    if "onianime.eu" in (parsed.netloc or "").lower() and "/api/anime/proxy" in (parsed.path or ""):
+        qs = urllib.parse.parse_qs(parsed.query)
+        inner = (qs.get("url") or [""])[0]
+        ref = (qs.get("referer") or [""])[0]
+        if inner:
+            return inner, ref
+    return url, ""
+
+
+def _infer_stream_referer(url: str, ref: str = "") -> str:
+    if ref:
+        return ref
+    host = (urllib.parse.urlparse(url).netloc or "").lower()
+    if "nexabloom.top" in host:
+        return "https://megaplay.buzz/"
+    if "krussdomi.com" in host:
+        return "https://krussdomi.com/"
+    if "animegg.org" in host:
+        return "https://www.animegg.org/"
+    return ""
+
+
+def _build_stream_headers(url: str, ref: str = "") -> dict:
+    inferred_ref = _infer_stream_referer(url, ref)
+    if inferred_ref:
+        parsed_ref = urllib.parse.urlparse(inferred_ref)
+        origin = f"{parsed_ref.scheme}://{parsed_ref.netloc}" if parsed_ref.scheme and parsed_ref.netloc else ""
+        hdrs = {
+            "User-Agent": _STREAM_HEADERS["User-Agent"],
+            "Referer": inferred_ref,
+        }
+        if origin:
+            hdrs["Origin"] = origin
+        return hdrs
+    return dict(_STREAM_HEADERS)
+
+
+def _proxy_query(target_url: str, ref: str = "") -> str:
+    q = f"url={urllib.parse.quote(target_url, safe='')}"
+    if ref:
+        q += f"&ref={urllib.parse.quote(ref, safe='')}"
+    return q
+
+
+def _parse_master_variants(master_text: str, master_url: str, ref: str = ""):
     """Extract quality levels from master.m3u8 text."""
     lines = [ln.strip() for ln in master_text.splitlines() if ln.strip()]
     qualities = []
@@ -1420,7 +1823,7 @@ def _parse_master_variants(master_text: str, master_url: str):
                     "bandwidth": bandwidth,
                     "label": label,
                     "raw_url": full_url,
-                    "url": f"/api/player/hls?url={urllib.parse.quote(full_url, safe='')}",
+                    "url": f"/api/player/hls?{_proxy_query(full_url, ref)}",
                 })
                 i += 2
                 continue
@@ -1433,7 +1836,7 @@ _RESOLVE_CACHE: dict = {}
 _HLS_PLAYLIST_CACHE: dict = {}
 
 
-def _rewrite_hls_playlist(raw_text: str, url: str) -> str:
+def _rewrite_hls_playlist(raw_text: str, url: str, ref: str = "") -> str:
     """Rewrite a master or media .m3u8 playlist so all sub-playlists and segments route via our fast proxy."""
     out_lines = []
     for raw_line in raw_text.splitlines():
@@ -1449,8 +1852,8 @@ def _rewrite_hls_playlist(raw_text: str, url: str) -> str:
                     u = urllib.parse.urljoin(url, raw_uri)
                     parsed_u = urllib.parse.urlparse(u)
                     if parsed_u.path.endswith(".m3u8"):
-                        return f'URI="/api/player/hls?url={urllib.parse.quote(u, safe="")}"'
-                    return f'URI="/api/player/segment?url={urllib.parse.quote(u, safe="")}"'
+                        return f'URI="/api/player/hls?{_proxy_query(u, ref)}"'
+                    return f'URI="/api/player/segment?{_proxy_query(u, ref)}"'
                 line = re.sub(r'URI="([^"]+)"', _repl_uri, line)
             out_lines.append(line)
             continue
@@ -1458,18 +1861,123 @@ def _rewrite_hls_playlist(raw_text: str, url: str) -> str:
         full_url = urllib.parse.urljoin(url, line)
         parsed_target = urllib.parse.urlparse(full_url)
         if parsed_target.path.endswith(".m3u8"):
-            out_lines.append(f"/api/player/hls?url={urllib.parse.quote(full_url, safe='')}")
+            out_lines.append(f"/api/player/hls?{_proxy_query(full_url, ref)}")
         else:
-            out_lines.append(f"/api/player/segment?url={urllib.parse.quote(full_url, safe='')}")
+            out_lines.append(f"/api/player/segment?{_proxy_query(full_url, ref)}")
 
     return "\n".join(out_lines)
+
+
+_ZOKO_MIRROR_HOSTS = (
+    "https://hls1.zoko1.cfd",
+    "https://hls1.proxy1.cfd",
+    "https://hls.dramahot.top",
+    "https://hls1.drama1.cfd",
+)
+_ZOKO_HOST_NAMES = {"hls.dramahot.top", "hls1.drama1.cfd", "hls1.zoko1.cfd", "hls1.proxy1.cfd"}
+_ZOKO_BAD_HOSTS: dict[str, float] = {}
+
+
+def _mark_zoko_host_bad(target_url: str, ttl: float = 600.0):
+    parsed = urllib.parse.urlparse(target_url)
+    host = (parsed.netloc or "").lower()
+    if host in _ZOKO_HOST_NAMES:
+        _ZOKO_BAD_HOSTS[f"{parsed.scheme}://{host}"] = _time.time() + ttl
+
+
+def _build_zoko_mirror_candidates(url: str) -> list[str]:
+    parsed = urllib.parse.urlparse(url)
+    host = (parsed.netloc or "").lower()
+    path = parsed.path or ""
+    if not (path.startswith(("/p/", "/s/", "/v/")) or host in _ZOKO_HOST_NAMES):
+        return [url]
+    suffix = f"{path}{'?' + parsed.query if parsed.query else ''}"
+    raw_cands = [url]
+    for mirror in _ZOKO_MIRROR_HOSTS:
+        alt = f"{mirror}{suffix}"
+        if alt not in raw_cands:
+            raw_cands.append(alt)
+    now = _time.time()
+    good = []
+    bad = []
+    for c in raw_cands:
+        cp = urllib.parse.urlparse(c)
+        origin = f"{cp.scheme}://{(cp.netloc or '').lower()}"
+        if _ZOKO_BAD_HOSTS.get(origin, 0.0) > now:
+            bad.append(c)
+        else:
+            good.append(c)
+    return good + bad
+
+
+def _fetch_upstream_with_mirrors(url: str, req_headers: dict, timeout=(2.5, 7.0)):
+    """Fetch playlist/subtitle/manifest URL with automatic Zoko CDN mirror failover on 403/5xx/timeout."""
+    candidates = _build_zoko_mirror_candidates(url)
+    last_resp = None
+    last_err = None
+    for cand in candidates:
+        try:
+            resp = _STREAM_SESSION.get(cand, headers=req_headers, timeout=timeout)
+            if resp.status_code == 200:
+                return resp, cand
+            if resp.status_code in (403, 429, 500, 502, 503, 504):
+                _mark_zoko_host_bad(cand)
+            if last_resp is not None:
+                try:
+                    last_resp.close()
+                except Exception:
+                    pass
+            last_resp = resp
+        except Exception as e:
+            _mark_zoko_host_bad(cand, ttl=180.0)
+            last_err = e
+            continue
+    if last_resp is not None:
+        return last_resp, url
+    if last_err is not None:
+        raise last_err
+    raise RuntimeError("No upstream candidates succeeded")
+
+
+def _warm_hls_master(master_url: str, req_headers: dict, ref: str = ""):
+    """Fetch master.m3u8 (with mirror failover), rewrite it, parse quality variants, and pre-warm top 2 variants."""
+    qualities = []
+    master_playlist_text = ""
+    mr, eff_master_url = _fetch_upstream_with_mirrors(master_url, req_headers, timeout=(2.5, 6.0))
+    if mr.status_code == 200 and "#EXTM3U" in mr.text:
+        master_playlist_text = _rewrite_hls_playlist(mr.text, eff_master_url, ref=ref)
+        _HLS_PLAYLIST_CACHE[(master_url, ref)] = (_time.time(), master_playlist_text)
+        _HLS_PLAYLIST_CACHE[(eff_master_url, ref)] = (_time.time(), master_playlist_text)
+        qualities = _parse_master_variants(mr.text, eff_master_url, ref=ref)
+        if qualities:
+            from concurrent.futures import ThreadPoolExecutor
+
+            def _warm_variant(q_item):
+                raw_v = q_item["raw_url"]
+                try:
+                    vr, eff_v_url = _fetch_upstream_with_mirrors(raw_v, req_headers, timeout=(2.5, 5.5))
+                    if vr.status_code == 200 and "#EXTM3U" in vr.text:
+                        rewritten = _rewrite_hls_playlist(vr.text, eff_v_url, ref=ref)
+                        _HLS_PLAYLIST_CACHE[(raw_v, ref)] = (_time.time(), rewritten)
+                        _HLS_PLAYLIST_CACHE[(eff_v_url, ref)] = (_time.time(), rewritten)
+                        return rewritten
+                except Exception:
+                    pass
+                return ""
+
+            targets = qualities[:2]
+            with ThreadPoolExecutor(max_workers=len(targets)) as ex:
+                for q_item, pl_text in zip(targets, ex.map(_warm_variant, targets)):
+                    if pl_text:
+                        q_item["playlist_text"] = pl_text
+    return mr.status_code, master_playlist_text, qualities
 
 
 @router.get("/player/resolve")
 def player_resolve(url: str = Query(...)):
     """
     Extract direct HLS master playlist, quality variants, multi-language VTT subtitles,
-    and intro/outro skip timestamps from an embed URL, with in-memory caching and playlist pre-warming.
+    and intro/outro skip timestamps from an embed URL or direct Haseeb stream/proxy URL.
     """
     if not url.startswith("http://") and not url.startswith("https://"):
         raise HTTPException(status_code=400, detail="Invalid embed URL")
@@ -1480,9 +1988,62 @@ def player_resolve(url: str = Query(...)):
         return cached_res[1]
 
     try:
+        actual_url, custom_ref = _unwrap_onianime_proxy(url)
+        parsed_actual = urllib.parse.urlparse(actual_url)
+        actual_path_lower = (parsed_actual.path or "").lower()
+        is_unwrapped_proxy = actual_url != url
+
+        # Direct MP4 (e.g. Haseeb animegg provider)
+        if ".mp4" in actual_path_lower or "animegg.org/play/" in actual_url.lower():
+            mp4_proxy = f"/api/player/segment?{_proxy_query(actual_url, custom_ref)}"
+            result_payload = {
+                "ok": True,
+                "embed_url": url,
+                "is_mp4": True,
+                "mp4_url": mp4_proxy,
+                "raw_master_url": actual_url,
+                "master_url": mp4_proxy,
+                "master_playlist": "",
+                "qualities": [],
+                "subtitles": [],
+                "skip": {"intro": None, "outro": None},
+                "poster": "",
+                "video_id": None,
+                "download_url": mp4_proxy,
+            }
+            if len(_RESOLVE_CACHE) > 200:
+                _RESOLVE_CACHE.clear()
+            _RESOLVE_CACHE[url] = (_time.time(), result_payload)
+            return result_payload
+
+        # Direct HLS .m3u8 (e.g. Haseeb yuki/kaa/anizone providers)
+        if actual_path_lower.endswith(".m3u8") or ".m3u8" in actual_path_lower or is_unwrapped_proxy:
+            req_hdrs = _build_stream_headers(actual_url, custom_ref)
+            eff_ref = _infer_stream_referer(actual_url, custom_ref)
+            status_code, master_playlist_text, qualities = _warm_hls_master(actual_url, req_hdrs, ref=eff_ref)
+            if status_code != 200 or not master_playlist_text:
+                raise HTTPException(status_code=502, detail=f"Direct HLS upstream returned {status_code}")
+            result_payload = {
+                "ok": True,
+                "embed_url": url,
+                "raw_master_url": actual_url,
+                "master_url": f"/api/player/hls?{_proxy_query(actual_url, eff_ref)}",
+                "master_playlist": master_playlist_text,
+                "qualities": qualities,
+                "subtitles": [],
+                "skip": {"intro": None, "outro": None},
+                "poster": "",
+                "video_id": None,
+                "download_url": "",
+            }
+            if len(_RESOLVE_CACHE) > 200:
+                _RESOLVE_CACHE.clear()
+            _RESOLVE_CACHE[url] = (_time.time(), result_payload)
+            return result_payload
+
         r = _STREAM_SESSION.get(url, headers={
             "User-Agent": _STREAM_HEADERS["User-Agent"],
-            "Referer": "https://hianime.at/",
+            "Referer": "https://hianime.fm/",
         }, timeout=10)
         if r.status_code != 200:
             raise HTTPException(status_code=502, detail=f"Upstream embed returned {r.status_code}")
@@ -1496,36 +2057,10 @@ def player_resolve(url: str = Query(...)):
         if not master_url:
             raise HTTPException(status_code=422, detail="No HLS source URL in payload")
 
-        # Fetch master.m3u8 to discover quality variants & pre-warm rewritten playlists inline
         qualities = []
         master_playlist_text = ""
         try:
-            mr = _STREAM_SESSION.get(master_url, headers=_STREAM_HEADERS, timeout=(2.5, 6.0))
-            if mr.status_code == 200 and "#EXTM3U" in mr.text:
-                master_playlist_text = _rewrite_hls_playlist(mr.text, master_url)
-                _HLS_PLAYLIST_CACHE[master_url] = (_time.time(), master_playlist_text)
-                qualities = _parse_master_variants(mr.text, master_url)
-                if qualities:
-                    from concurrent.futures import ThreadPoolExecutor
-
-                    def _warm_variant(q_item):
-                        raw_v = q_item["raw_url"]
-                        try:
-                            vr = _STREAM_SESSION.get(raw_v, headers=_STREAM_HEADERS, timeout=(2.5, 5.5))
-                            if vr.status_code == 200 and "#EXTM3U" in vr.text:
-                                rewritten = _rewrite_hls_playlist(vr.text, raw_v)
-                                _HLS_PLAYLIST_CACHE[raw_v] = (_time.time(), rewritten)
-                                return rewritten
-                        except Exception:
-                            pass
-                        return ""
-
-                    # Pre-fetch top 2 variants in parallel so client has 0ms playlist startup for Auto, 1080p, or 720p
-                    targets = qualities[:2]
-                    with ThreadPoolExecutor(max_workers=len(targets)) as ex:
-                        for q_item, pl_text in zip(targets, ex.map(_warm_variant, targets)):
-                            if pl_text:
-                                q_item["playlist_text"] = pl_text
+            _, master_playlist_text, qualities = _warm_hls_master(master_url, _STREAM_HEADERS, ref="")
         except Exception:
             pass
 
@@ -1572,13 +2107,15 @@ def _normalize_segment_url(seg_url: str, origin: str) -> str:
 
 
 @router.get("/player/hls")
-def player_hls(url: str = Query(...)):
+def player_hls(url: str = Query(...), ref: str = Query("")):
     """Proxy and rewrite master or media .m3u8 playlists with in-memory caching."""
     if not url.startswith("http://") and not url.startswith("https://"):
         raise HTTPException(status_code=400, detail="Invalid HLS URL")
 
+    eff_ref = _infer_stream_referer(url, ref)
+    cache_key = (url, eff_ref)
     now = _time.time()
-    cached_pl = _HLS_PLAYLIST_CACHE.get(url)
+    cached_pl = _HLS_PLAYLIST_CACHE.get(cache_key)
     if cached_pl and (now - cached_pl[0]) < 300:
         return Response(
             content=cached_pl[1],
@@ -1590,14 +2127,14 @@ def player_hls(url: str = Query(...)):
         )
 
     try:
-        r = _STREAM_SESSION.get(url, headers=_STREAM_HEADERS, timeout=10)
+        r, eff_url = _fetch_upstream_with_mirrors(url, _build_stream_headers(url, eff_ref), timeout=(2.5, 8.0))
         if r.status_code != 200:
             raise HTTPException(status_code=r.status_code, detail="Upstream HLS playlist error")
 
-        content = _rewrite_hls_playlist(r.text, url)
+        content = _rewrite_hls_playlist(r.text, eff_url, ref=eff_ref)
         if len(_HLS_PLAYLIST_CACHE) > 300:
             _HLS_PLAYLIST_CACHE.clear()
-        _HLS_PLAYLIST_CACHE[url] = (_time.time(), content)
+        _HLS_PLAYLIST_CACHE[cache_key] = (_time.time(), content)
         return Response(
             content=content,
             media_type="application/vnd.apple.mpegurl",
@@ -1613,20 +2150,14 @@ def player_hls(url: str = Query(...)):
 
 
 @router.get("/player/segment")
-def player_segment(request: Request, url: str = Query(...)):
-    """Proxy an individual MPEG-TS video segment with fast chunked streaming, Range pass-through, and mirror failover."""
+def player_segment(request: Request, url: str = Query(...), ref: str = Query("")):
+    """Proxy an individual MPEG-TS video segment or direct MP4 with fast chunked streaming, Range pass-through, and mirror failover."""
     if not url.startswith("http://") and not url.startswith("https://"):
         raise HTTPException(status_code=400, detail="Invalid segment URL")
 
-    parsed = urllib.parse.urlparse(url)
-    candidate_urls = [url]
-    if parsed.path.startswith("/s/"):
-        for fallback_host in ("https://hls1.drama1.cfd", "https://hls1.zoko1.cfd", "https://hls1.proxy1.cfd", "https://hls.dramahot.top"):
-            alt = f"{fallback_host}{parsed.path}{'?' + parsed.query if parsed.query else ''}"
-            if alt not in candidate_urls:
-                candidate_urls.append(alt)
+    candidate_urls = _build_zoko_mirror_candidates(url)
 
-    req_hdrs = dict(_STREAM_HEADERS)
+    req_hdrs = _build_stream_headers(url, ref)
     range_hdr = request.headers.get("range")
     if range_hdr:
         req_hdrs["Range"] = range_hdr
@@ -1665,6 +2196,8 @@ def player_segment(request: Request, url: str = Query(...)):
         last_status = r0.status_code
         if r0.status_code in (200, 206):
             return _build_stream_response(r0)
+        if r0.status_code in (403, 429, 500, 502, 503, 504):
+            _mark_zoko_host_bad(candidate_urls[0])
         r0.close()
     except Exception:
         pass
@@ -1712,7 +2245,7 @@ def player_vtt(url: str = Query(...)):
         raise HTTPException(status_code=400, detail="Invalid VTT URL")
 
     try:
-        r = _STREAM_SESSION.get(url, headers=_STREAM_HEADERS, timeout=10)
+        r, _ = _fetch_upstream_with_mirrors(url, _STREAM_HEADERS, timeout=(2.5, 8.0))
         if r.status_code != 200:
             raise HTTPException(status_code=r.status_code, detail="Failed to fetch subtitle file")
         return Response(
@@ -1739,10 +2272,10 @@ def player_playlist_segments(url: str = Query(...)):
         raise HTTPException(status_code=400, detail="Invalid playlist URL")
 
     try:
-        r = _STREAM_SESSION.get(url, headers=_STREAM_HEADERS, timeout=12)
+        r, eff_pl_url = _fetch_upstream_with_mirrors(url, _STREAM_HEADERS, timeout=(2.5, 10.0))
         if r.status_code != 200:
             raise HTTPException(status_code=r.status_code, detail="Upstream playlist fetch failed")
-
+        url = eff_pl_url
         parsed_base = urllib.parse.urlparse(url)
         origin = f"{parsed_base.scheme}://{parsed_base.netloc}"
 
@@ -1788,10 +2321,10 @@ def player_download(url: str = Query(...), filename: str = Query("KuroAnime_Epis
     if not safe_name.endswith(".ts") and not safe_name.endswith(".mp4"):
         safe_name += ".ts"
 
-    r = _STREAM_SESSION.get(url, headers=_STREAM_HEADERS, timeout=12)
+    r, eff_dl_url = _fetch_upstream_with_mirrors(url, _STREAM_HEADERS, timeout=(2.5, 10.0))
     if r.status_code != 200:
         raise HTTPException(status_code=r.status_code, detail="Failed to fetch playlist for download")
-
+    url = eff_dl_url
     parsed_base = urllib.parse.urlparse(url)
     origin = f"{parsed_base.scheme}://{parsed_base.netloc}"
 
@@ -1805,7 +2338,7 @@ def player_download(url: str = Query(...), filename: str = Query("KuroAnime_Epis
     def _stream_generator():
         for seg_url in seg_urls:
             try:
-                sr = _STREAM_SESSION.get(seg_url, headers=_STREAM_HEADERS, timeout=15)
+                sr, _ = _fetch_upstream_with_mirrors(seg_url, _STREAM_HEADERS, timeout=(3.0, 12.0))
                 if sr.status_code == 200 and sr.content:
                     yield sr.content
             except Exception:
@@ -1831,7 +2364,7 @@ def clean_stream(url: str = Query(...)):
             url,
             headers={
                 "User-Agent": _STREAM_HEADERS["User-Agent"],
-                "Referer": "https://hianime.at/",
+                "Referer": "https://hianime.fm/",
             },
             timeout=10,
         )
@@ -2097,7 +2630,7 @@ def get_vegeta_knowledge_base(conn_or_fn=None):
                    mal_score, anilist_score, anilist_popularity,
                    studios, duration, episode_count, genres, al_genres,
                    synopsis, al_description, seasons_json, anilist_status,
-                   anilist_id
+                   anilist_id, poster_url, poster_large
             FROM anime
         """)
         kb_rows = c.fetchall()
@@ -2184,7 +2717,10 @@ def get_vegeta_knowledge_base(conn_or_fn=None):
         genres_display = ", ".join(g_tokens[:5]) if g_tokens else "Action, Adventure"
         genres_lower = (" ".join(g_tokens) + " " + raw_genres).lower()
 
-        syn_clean = _clean_html(r[18] or r[19] or "")
+        syn_s1 = _clean_html(r[18] or "")
+        syn_al = _clean_html(r[19] or "")
+        syn_clean = syn_al if len(syn_al) > len(syn_s1) else (syn_s1 or syn_al)
+        syn_combined_lower = f"{syn_s1} {syn_al}".strip().lower()
         year_str = str(season_year) if season_year else ""
         if not year_str and premiered:
             m = re.findall(r"\d{4}", premiered)
@@ -2243,8 +2779,10 @@ def get_vegeta_knowledge_base(conn_or_fn=None):
             "genres": genres_display,
             "genres_lower": genres_lower,
             "synopsis": syn_clean,
-            "synopsis_lower": syn_clean.lower(),
+            "synopsis_lower": syn_combined_lower,
             "seasons_json": r[20],
+            "poster_url": (r[23] or "").strip() if len(r) > 23 else "",
+            "poster_large": (r[24] or "").strip() if len(r) > 24 else "",
         }
         al_id = r[22] if len(r) > 22 else None
         item["anilist_id"] = al_id
@@ -2447,12 +2985,17 @@ def _find_exact_or_fuzzy_title(user_msg: str, kb_items: list):
         if best_title_score >= 60.0:
             primary_boost = 30.0 if is_primary_exact else 0.0
             eng_boost = 15.0 if is_eng_exact else 0.0
+            t_low_cmp = (it.get("title_english") or it.get("title") or "").lower()
             movie_penalty = -35.0 if ("movie" in it["title"].lower() and "movie" not in check_phrase) else 0.0
+            q_wants_sequel = bool(re.search(r"\b(season\s*[2-9]|part\s*[2-9]|2nd|3rd|4th|arc|shippuden|brotherhood|hashira|entertainment|swordsmith|arise from|shibuya|culling|final|cour)\b", check_phrase))
+            sequel_penalty = 0.0
+            if not q_wants_sequel and re.search(r"\b(season\s*[2-9]|part\s*[2-9]|cour\s*[2-9]|2nd season|3rd season|4th season|hashira training|entertainment district|swordsmith village|arise from the shadow|chronicle|recap|ova)\b", t_low_cmp):
+                sequel_penalty = -18.0
             tv_boost = 10.0 if it["type"] == "TV" else 0.0
-            pop_boost = min((it["popularity"] or 0) / 10000.0, 20.0)
-            ep_boost = min((it["episode_count"] or 1) / 10.0, 15.0)
+            pop_boost = min((it["popularity"] or 0) / 25000.0, 45.0)
+            ep_boost = min((it["episode_count"] or 1) / 10.0, 12.0)
             score_boost = (it["score"] / 10.0) * 5.0
-            total = best_title_score + primary_boost + eng_boost + movie_penalty + tv_boost + pop_boost + ep_boost + score_boost
+            total = best_title_score + primary_boost + eng_boost + movie_penalty + sequel_penalty + tv_boost + pop_boost + ep_boost + score_boost
             scored.append((total, it))
 
     if not scored:
@@ -2476,6 +3019,94 @@ def _find_exact_or_fuzzy_title(user_msg: str, kb_items: list):
 
 
 _CHAR_VISUAL_CACHE: dict = {"loaded": False, "features": None, "meta": None}
+_POSTER_VISUAL_CACHE: dict = {"loaded": False, "features": None, "dhashes": None, "meta": None}
+_VEGETA_BRAIN_CACHE: dict = {"loaded": False, "ready": False}
+_VG_HAIR_COLOR_ORDER = (
+    "pink hair", "black hair", "brown hair", "blonde hair", "blue hair",
+    "red hair", "green hair", "white hair", "silver hair", "grey hair",
+    "purple hair", "orange hair", "aqua hair",
+)
+_VG_HAIR_BITS = {tag: (1 << idx) for idx, tag in enumerate(_VG_HAIR_COLOR_ORDER)}
+_VG_HAIR_BRIDGE = {
+    "pink hair": [("red hair", 0.40)],
+    "red hair": [("pink hair", 0.35), ("orange hair", 0.25)],
+    "white hair": [("silver hair", 0.48), ("grey hair", 0.40)],
+    "silver hair": [("white hair", 0.48), ("grey hair", 0.42)],
+    "grey hair": [("silver hair", 0.40), ("white hair", 0.35)],
+    "blue hair": [("aqua hair", 0.45)],
+    "aqua hair": [("blue hair", 0.45)],
+    "brown eyes": [("black eyes", 0.28)],
+    "black eyes": [("brown eyes", 0.25)],
+}
+_VG_EYE_COLOR_GROUPS = (
+    ("blue eyes", "aqua eyes"),
+    ("red eyes",),
+    ("green eyes",),
+    ("yellow eyes", "orange eyes"),
+    ("purple eyes",),
+    ("pink eyes",),
+    ("brown eyes", "black eyes"),
+)
+_VG_SIGNATURE_VISUAL_TAGS = {
+    "straw hat", "blindfold", "eyepatch", "horns", "pointy ears", "animal ears",
+    "cat ears", "fox ears", "glasses", "goggles", "scar", "facial mark", "mustache",
+    "beard", "bald", "katana", "scythe", "bandages", "twintails", "ahoge", "halo",
+    "wings", "tail", "kimono", "headband", "mask", "cigarette", "red scarf", "white scarf",
+}
+
+
+def _vg_load_char_brain() -> dict | None:
+    """Lazy-load Vegeta's trained sparse TF-IDF anime character appearance brain."""
+    if _VEGETA_BRAIN_CACHE["loaded"]:
+        return _VEGETA_BRAIN_CACHE if _VEGETA_BRAIN_CACHE["ready"] else None
+    _VEGETA_BRAIN_CACHE["loaded"] = True
+    try:
+        import numpy as np
+        base_dir = os.path.dirname(os.path.abspath(__file__))
+        cand_paths = [
+            os.path.join(base_dir, "vegeta_char_brain.npz"),
+            os.path.join(os.getcwd(), "api", "vegeta_char_brain.npz"),
+            os.path.join(os.getcwd(), "anime_app", "web", "api", "vegeta_char_brain.npz"),
+        ]
+        brain_path = next((p for p in cand_paths if os.path.exists(p)), None)
+        _, meta = _load_char_visuals()
+        if not brain_path or not meta:
+            return None
+        npz = np.load(brain_path, allow_pickle=False)
+        indptr = npz["indptr"].astype(np.int32)
+        indices = npz["indices"].astype(np.int32)
+        data_f32 = npz["data"].astype(np.float32)
+        idf = npz["idf"].astype(np.float32)
+        vocab = [str(v) for v in npz["vocab"]]
+        gender = npz["gender"].astype(np.int8)
+        hair_mask = npz["hair_mask"].astype(np.uint32)
+        fav = npz["favourites"].astype(np.float32)
+        role = npz["role"].astype(np.float32)
+        n_chars = len(indptr) - 1
+        if n_chars != len(meta):
+            return None
+        nnz = np.diff(indptr).astype(np.float32)
+        sparsity_scale = np.clip(np.sqrt(nnz / 14.0), 0.25, 1.0).astype(np.float32)
+        row_idx = np.repeat(np.arange(n_chars, dtype=np.int32), np.diff(indptr))
+        pop_bonus = np.clip(np.log1p(np.maximum(fav, 0.0)) / 10.6, 0.0, 1.0).astype(np.float32)
+        _VEGETA_BRAIN_CACHE.update({
+            "ready": True,
+            "n_chars": n_chars,
+            "row_idx": row_idx,
+            "indices": indices,
+            "data_f32": data_f32,
+            "idf": idf,
+            "vocab_map": {t: i for i, t in enumerate(vocab)},
+            "gender": gender,
+            "hair_mask": hair_mask,
+            "pop_bonus": pop_bonus,
+            "role": role,
+            "sparsity_scale": sparsity_scale,
+        })
+        return _VEGETA_BRAIN_CACHE
+    except Exception as err:
+        print(f"Character brain load error: {err}")
+        return None
 
 
 def _load_char_visuals() -> tuple:
@@ -2487,9 +3118,17 @@ def _load_char_visuals() -> tuple:
         import gzip
         import numpy as np
         base_dir = os.path.dirname(os.path.abspath(__file__))
-        npz_path = os.path.join(base_dir, "vegeta_char_visuals.npz")
-        meta_path = os.path.join(base_dir, "vegeta_char_visuals_meta.json.gz")
-        if not os.path.exists(npz_path) or not os.path.exists(meta_path):
+        npz_path = next((p for p in (
+            os.path.join(base_dir, "vegeta_char_visuals.npz"),
+            os.path.join(os.getcwd(), "api", "vegeta_char_visuals.npz"),
+            os.path.join(os.getcwd(), "anime_app", "web", "api", "vegeta_char_visuals.npz"),
+        ) if os.path.exists(p)), None)
+        meta_path = next((p for p in (
+            os.path.join(base_dir, "vegeta_char_visuals_meta.json.gz"),
+            os.path.join(os.getcwd(), "api", "vegeta_char_visuals_meta.json.gz"),
+            os.path.join(os.getcwd(), "anime_app", "web", "api", "vegeta_char_visuals_meta.json.gz"),
+        ) if os.path.exists(p)), None)
+        if not npz_path or not meta_path:
             return None, None
         data = np.load(npz_path)
         features = data["features"].astype(np.float32)
@@ -2500,6 +3139,110 @@ def _load_char_visuals() -> tuple:
         return features, meta
     except Exception:
         return None, None
+
+
+def _load_poster_visuals() -> tuple:
+    """Lazy-load the prebuilt Google-Lens anime cover/poster visual & dHash index."""
+    if _POSTER_VISUAL_CACHE["loaded"]:
+        return _POSTER_VISUAL_CACHE["features"], _POSTER_VISUAL_CACHE["dhashes"], _POSTER_VISUAL_CACHE["meta"]
+    _POSTER_VISUAL_CACHE["loaded"] = True
+    try:
+        import gzip
+        import numpy as np
+        base_dir = os.path.dirname(os.path.abspath(__file__))
+        npz_path = next((p for p in (
+            os.path.join(base_dir, "vegeta_poster_visuals.npz"),
+            os.path.join(os.getcwd(), "api", "vegeta_poster_visuals.npz"),
+            os.path.join(os.getcwd(), "anime_app", "web", "api", "vegeta_poster_visuals.npz"),
+        ) if os.path.exists(p)), None)
+        meta_path = next((p for p in (
+            os.path.join(base_dir, "vegeta_poster_meta.json.gz"),
+            os.path.join(os.getcwd(), "api", "vegeta_poster_meta.json.gz"),
+            os.path.join(os.getcwd(), "anime_app", "web", "api", "vegeta_poster_meta.json.gz"),
+        ) if os.path.exists(p)), None)
+        if not npz_path or not meta_path:
+            return None, None, None
+        data = np.load(npz_path)
+        features = data["features"].astype(np.float32)
+        dhashes = data["dhashes"].astype(np.uint64)
+        with gzip.open(meta_path, "rb") as f:
+            meta = json.loads(f.read().decode("utf-8"))
+        _POSTER_VISUAL_CACHE["features"] = features
+        _POSTER_VISUAL_CACHE["dhashes"] = dhashes
+        _POSTER_VISUAL_CACHE["meta"] = meta
+        return features, dhashes, meta
+    except Exception:
+        return None, None, None
+
+
+def _compute_img_dhash64(img_bgr) -> int:
+    """Compute a 64-bit difference hash invariant to brightness/scaling."""
+    import cv2
+    gray = cv2.cvtColor(cv2.resize(img_bgr, (9, 8), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
+    diff = gray[:, 1:] > gray[:, :-1]
+    val = 0
+    for bit in diff.ravel():
+        val = (val << 1) | int(bool(bit))
+    return int(val)
+
+
+def _match_poster_visual(raw_bytes: bytes, kb: dict, top_k: int = 3) -> list[dict]:
+    """Match an uploaded poster, cover art, or banner image against catalog covers."""
+    features, dhashes, meta = _load_poster_visuals()
+    if features is None or dhashes is None or not meta:
+        return []
+    try:
+        import cv2
+        import numpy as np
+        img = cv2.imdecode(np.frombuffer(raw_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+        if img is None or img.size == 0:
+            return []
+        ph_i, pw_i = img.shape[:2]
+        variants = [img, cv2.flip(img, 1)]
+        if ph_i >= 80 and pw_i >= 80:
+            variants.append(img[int(ph_i * 0.06):int(ph_i * 0.94), int(pw_i * 0.06):int(pw_i * 0.94)])
+        best_cos = np.zeros(len(meta), dtype=np.float32)
+        best_dhash_sim = np.zeros(len(meta), dtype=np.float32)
+        for v_img in variants:
+            vec = _extract_visual_descriptor(v_img)
+            if vec is not None:
+                best_cos = np.maximum(best_cos, np.clip(features @ vec, 0.0, 1.0))
+            qh = np.uint64(_compute_img_dhash64(v_img))
+            xor_arr = np.bitwise_xor(dhashes, qh)
+            # Vectorized popcount via byte lookup table
+            bytes_view = xor_arr.view(np.uint8).reshape(-1, 8)
+            pop_lut = np.array([bin(i).count("1") for i in range(256)], dtype=np.int32)
+            hamming = pop_lut[bytes_view].sum(axis=1).astype(np.float32)
+            best_dhash_sim = np.maximum(best_dhash_sim, 1.0 - hamming / 64.0)
+
+        combined = best_cos * 0.72 + best_dhash_sim * 0.28
+        top_idx = np.argsort(combined)[::-1][:top_k]
+        by_al = kb.get("by_anilist_id") or {}
+        by_id = kb.get("by_id") or {}
+        results = []
+        for idx in top_idx:
+            i = int(idx)
+            m = meta[i]
+            matched_item = None
+            if m.get("al") and int(m["al"]) in by_al:
+                matched_item = by_al[int(m["al"])]
+            elif m.get("aid") and int(m["aid"]) in by_id:
+                matched_item = by_id[int(m["aid"])]
+            elif m.get("t"):
+                matched_item, _ = _find_exact_or_fuzzy_title(m["t"], kb["items"])
+            if not matched_item:
+                continue
+            results.append({
+                "score": float(combined[i]),
+                "cos": float(best_cos[i]),
+                "dhash_sim": float(best_dhash_sim[i]),
+                "anime_title": _vg_title(matched_item),
+                "matched_item": matched_item,
+                "source": "poster-lens",
+            })
+        return results
+    except Exception:
+        return []
 
 
 def _extract_artwork_crop(raw_bytes: bytes) -> bytes | None:
@@ -2536,15 +3279,21 @@ def _extract_artwork_crop(raw_bytes: bytes) -> bytes | None:
                         if ok:
                             return buf.tobytes()
 
-        # Case 2: Outer uniform white or black borders around an anime frame
-        non_border = ((gray > 18) & (gray < 236)).astype(np.uint8) * 255
-        opened = cv2.morphologyEx(non_border, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (9, 9)))
-        c3, _ = cv2.findContours(opened, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        if c3:
-            art = max(c3, key=cv2.contourArea)
-            ax, ay, aw, ah = cv2.boundingRect(art)
-            if aw >= 60 and ah >= 60 and (aw * ah) < 0.88 * W * H and (aw * ah) >= 0.15 * W * H:
-                crop = img[ay:ay + ah, ax:ax + aw]
+        # Case 2: Only trim truly uniform solid black/white letterbox or phone borders around edges
+        row_std = gray.std(axis=1)
+        row_mean = gray.mean(axis=1)
+        col_std = gray.std(axis=0)
+        col_mean = gray.mean(axis=0)
+        is_border_row = (row_std < 6.0) & ((row_mean < 16.0) | (row_mean > 238.0))
+        is_border_col = (col_std < 6.0) & ((col_mean < 16.0) | (col_mean > 238.0))
+        valid_rows = np.where(~is_border_row)[0]
+        valid_cols = np.where(~is_border_col)[0]
+        if valid_rows.size > 0 and valid_cols.size > 0:
+            y0, y1 = int(valid_rows[0]), int(valid_rows[-1]) + 1
+            x0, x1 = int(valid_cols[0]), int(valid_cols[-1]) + 1
+            aw, ah = x1 - x0, y1 - y0
+            if aw >= 60 and ah >= 60 and (aw * ah) < 0.92 * W * H and (aw * ah) >= 0.18 * W * H:
+                crop = img[y0:y1, x0:x1]
                 ok, buf = cv2.imencode(".jpg", crop, [cv2.IMWRITE_JPEG_QUALITY, 94])
                 if ok:
                     return buf.tobytes()
@@ -2655,8 +3404,626 @@ def _match_character_visual(raw_bytes: bytes, kb: dict, top_k: int = 3) -> list[
         return []
 
 
-def _vegeta_reverse_image_search(image_base64: str, kb: dict) -> dict:
-    """Reverse search an anime screenshot using trace.moe with auto-cropping & strict confidence gating."""
+_VG_WD_TAGGER_BACKENDS = [
+    ("https://smilingwolf-wd-tagger.hf.space", "SmilingWolf/wd-swinv2-tagger-v3", 0.12, False, 0.22, False),
+    ("https://ashen-sensored-wd-eva02-tagger-2026-canary.hf.space", "ashen-sensored/wd-eva02-tagger-2026-canary", 0.14, False, 0.25, False),
+    ("https://smilingwolf-wd-tagger.hf.space", "SmilingWolf/wd-vit-tagger-v3", 0.12, False, 0.22, False),
+]
+
+_VG_CHAR_SORTED_CACHE: dict = {"ready": False, "map": {}}
+_VG_GENERIC_WD_TAGS = {
+    "1girl", "1boy", "2girls", "2boys", "multiple girls", "multiple boys", "solo", "looking at viewer",
+    "smile", "open mouth", "blush", "short hair", "long hair", "black hair", "brown hair", "blonde hair",
+    "blue hair", "red hair", "white hair", "silver hair", "green hair", "pink hair", "purple hair",
+    "blue eyes", "red eyes", "brown eyes", "green eyes", "yellow eyes", "purple eyes", "upper body",
+    "portrait", "simple background", "white background", "black background", "blurry", "english text",
+    "japanese text", "fake screenshot", "text focus", "speech bubble", "phone", "smartphone", "cellphone",
+    "shirt", "jacket", "coat", "dress", "skirt", "pants", "gloves", "hat", "scar", "sword", "weapon",
+    "fire", "smoke", "building", "sky", "cloud", "night", "dark", "outdoors", "indoors", "monochrome",
+    "greyscale", "comic", "chibi", "full body", "cowboy shot", "close-up", "profile", "from behind",
+    "male focus", "female focus", "breasts", "cleavage", "teeth", "holding", "standing", "sitting",
+}
+
+
+def _vg_prepare_vision_jpeg(raw_bytes: bytes, max_dim: int = 960) -> bytes:
+    """Normalize arbitrary image bytes (PNG/WebP/large phone shots) into a compact JPEG for fast API upload."""
+    try:
+        import cv2
+        import numpy as np
+        arr = np.frombuffer(raw_bytes, dtype=np.uint8)
+        img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if img is None or img.size == 0:
+            return raw_bytes
+        h, w = img.shape[:2]
+        if max(h, w) > max_dim:
+            scale = max_dim / float(max(h, w))
+            img = cv2.resize(img, (max(1, int(w * scale)), max(1, int(h * scale))), interpolation=cv2.INTER_AREA)
+        ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
+        if ok:
+            return buf.tobytes()
+    except Exception:
+        pass
+    return raw_bytes
+
+
+def _vg_query_trace_moe(payload_bytes: bytes) -> list[dict]:
+    """Query trace.moe with border auto-cropping enabled."""
+    import urllib.request as _urllib_req
+    req = _urllib_req.Request(
+        "https://api.trace.moe/search?cutBorders",
+        data=payload_bytes,
+        headers={
+            "Content-Type": "image/jpeg",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        },
+    )
+    with _urllib_req.urlopen(req, timeout=9) as res:
+        data = json.loads(res.read().decode("utf-8"))
+        return data.get("result") or []
+
+
+def _vg_fold_romanization(token: str) -> str:
+    """Fold Japanese macron variants (ou->o, uu->u) for character-name matching."""
+    t = re.sub(r"[^a-z0-9]", "", token.lower())
+    t = t.replace("ou", "o").replace("uu", "u")
+    return t
+
+
+def _vg_get_sorted_char_index(kb: dict) -> dict:
+    """Build and cache token-sorted character lookup map to match Family-Given and Given-Family orders."""
+    char_idx = kb.get("character_index") or {}
+    if _VG_CHAR_SORTED_CACHE["ready"] and _VG_CHAR_SORTED_CACHE["map"]:
+        return _VG_CHAR_SORTED_CACHE["map"]
+    sorted_map: dict = {}
+    for ck, entries in char_idx.items():
+        toks = [t for t in ck.split() if len(t) >= 2] or ck.split()
+        if len(toks) >= 2:
+            k_norm = " ".join(sorted(toks))
+            k_fold = " ".join(sorted(_vg_fold_romanization(t) for t in toks))
+            sorted_map.setdefault(k_norm, []).extend(entries[:3])
+            if k_fold != k_norm:
+                sorted_map.setdefault(k_fold, []).extend(entries[:3])
+        elif len(toks) == 1:
+            k_fold = _vg_fold_romanization(toks[0])
+            if k_fold != toks[0]:
+                sorted_map.setdefault(k_fold, []).extend(entries[:3])
+    for k in sorted_map:
+        sorted_map[k].sort(key=lambda x: (1 if x[1] == "M" else 0, x[2].get("popularity") or 0), reverse=True)
+    if char_idx:
+        _VG_CHAR_SORTED_CACHE["ready"] = True
+        _VG_CHAR_SORTED_CACHE["map"] = sorted_map
+    return sorted_map
+
+
+def _vg_call_gradio_tagger(base_url: str, model_repo: str, g_thresh: float, g_mcut: bool, c_thresh: float, c_mcut: bool, img_bytes: bytes, wall_timeout: float = 18.0) -> dict | None:
+    """Invoke a CPU Gradio WD-Tagger Space via REST + SSE without any API key."""
+    try:
+        t0 = _time.time()
+        up = _STREAM_SESSION.post(
+            f"{base_url}/gradio_api/upload",
+            files={"files": ("frame.jpg", img_bytes, "image/jpeg")},
+            timeout=8,
+        )
+        if not up.ok:
+            return None
+        uploaded = up.json()
+        if not uploaded:
+            return None
+        call_res = _STREAM_SESSION.post(
+            f"{base_url}/gradio_api/call/predict",
+            json={
+                "data": [
+                    {"path": uploaded[0], "meta": {"_type": "gradio.FileData"}},
+                    model_repo,
+                    g_thresh,
+                    g_mcut,
+                    c_thresh,
+                    c_mcut,
+                ]
+            },
+            timeout=8,
+        )
+        if not call_res.ok:
+            return None
+        eid = (call_res.json() or {}).get("event_id")
+        if not eid:
+            return None
+        with _STREAM_SESSION.get(f"{base_url}/gradio_api/call/predict/{eid}", stream=True, timeout=max(6.0, wall_timeout)) as ev:
+            if not ev.ok:
+                return None
+            last_event = ""
+            for raw_ln in ev.iter_lines(decode_unicode=True):
+                if _time.time() - t0 > wall_timeout:
+                    break
+                if not raw_ln:
+                    continue
+                if raw_ln.startswith("event:"):
+                    last_event = raw_ln[6:].strip()
+                    if last_event == "error":
+                        return None
+                elif raw_ln.startswith("data:") and last_event == "complete":
+                    payload = json.loads(raw_ln[5:].strip())
+                    if isinstance(payload, list) and len(payload) >= 4:
+                        chars = []
+                        if isinstance(payload[2], dict):
+                            chars = payload[2].get("confidences") or []
+                            if not chars and payload[2].get("label"):
+                                chars = [{"label": payload[2]["label"], "confidence": 0.75}]
+                        tag_scores = []
+                        tags = []
+                        if isinstance(payload[3], dict):
+                            for x in (payload[3].get("confidences") or []):
+                                lbl = str(x.get("label") or "").strip().lower()
+                                conf_val = float(x.get("confidence") or 0.0)
+                                if lbl:
+                                    tag_scores.append((lbl, conf_val))
+                                    if conf_val >= 0.28:
+                                        tags.append(lbl)
+                        return {
+                            "characters": [
+                                {"label": str(c.get("label") or "").strip(), "confidence": float(c.get("confidence") or 0.0)}
+                                for c in chars if c.get("label")
+                            ],
+                            "tags": tags,
+                            "tag_scores": tag_scores,
+                            "engine": model_repo,
+                        }
+                    break
+    except Exception as err:
+        print(f"WD-Tagger error ({model_repo}): {err}")
+    return None
+
+
+def _vg_hf_wd_tagger_identify(img_bytes: bytes) -> dict | None:
+    """Run primary WD-SwinV2 and 2026 EVA02 tagger Spaces concurrently and fuse predictions."""
+    norm_jpg = _vg_prepare_vision_jpeg(img_bytes, max_dim=768)
+    primary = _VG_WD_TAGGER_BACKENDS[:2]
+    outs = []
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futs = [
+            pool.submit(_vg_call_gradio_tagger, base_url, repo, g_th, g_mc, c_th, c_mc, norm_jpg, 16.0)
+            for base_url, repo, g_th, g_mc, c_th, c_mc in primary
+        ]
+        for fut in futs:
+            try:
+                res = fut.result()
+                if res and (res.get("characters") or res.get("tags")):
+                    outs.append(res)
+            except Exception:
+                pass
+
+    if not outs and len(_VG_WD_TAGGER_BACKENDS) > 2:
+        base_url, repo, g_th, g_mc, c_th, c_mc = _VG_WD_TAGGER_BACKENDS[2]
+        res = _vg_call_gradio_tagger(base_url, repo, g_th, g_mc, c_th, c_mc, norm_jpg, wall_timeout=16.0)
+        if res and (res.get("characters") or res.get("tags")):
+            outs.append(res)
+
+    if not outs:
+        return None
+    if len(outs) == 1:
+        return outs[0]
+
+    # Fuse character and visual tag confidences across both taggers cleanly
+    char_map: dict[str, dict] = {}
+    tag_map: dict[str, float] = {}
+    engines = []
+    for out in outs:
+        if out.get("engine"):
+            engines.append(out["engine"])
+        for c in (out.get("characters") or []):
+            lbl = str(c.get("label") or "").strip()
+            conf = float(c.get("confidence") or 0.0)
+            key = re.sub(r"[^a-z0-9]+", " ", lbl.lower()).strip()
+            if not key:
+                continue
+            if key in char_map:
+                prev = char_map[key]["confidence"]
+                # Dual-model agreement strengthens confidence safely below 1.0
+                char_map[key]["confidence"] = min(0.995, max(prev, conf) + 0.08 * min(prev, conf))
+            else:
+                char_map[key] = {"label": lbl, "confidence": conf}
+        for t_lbl, t_conf in (out.get("tag_scores") or []):
+            tag_map[t_lbl] = max(tag_map.get(t_lbl, 0.0), float(t_conf))
+
+    merged_chars = sorted(char_map.values(), key=lambda x: -x["confidence"])
+    merged_tag_scores = sorted(tag_map.items(), key=lambda x: -x[1])
+    merged_tags = [lbl for lbl, sc in merged_tag_scores if sc >= 0.28]
+    return {
+        "characters": merged_chars,
+        "tags": merged_tags,
+        "tag_scores": merged_tag_scores,
+        "engine": " + ".join(engines),
+    }
+
+
+def _vg_anilist_char_lookup(char_name: str, kb: dict) -> tuple[str, object | None]:
+    """Resolve a character name via free AniList GraphQL into a KuroAnime catalog item."""
+    query = """
+    query ($s: String) {
+      Page(perPage: 4) {
+        characters(search: $s, sort: FAVOURITES_DESC) {
+          name { full }
+          media(sort: POPULARITY_DESC, perPage: 3, type: ANIME) {
+            nodes { id idMal title { romaji english } }
+          }
+        }
+      }
+    }
+    """
+    candidates = [char_name]
+    parts = char_name.split()
+    if len(parts) == 2:
+        candidates.append(f"{parts[1]} {parts[0]}")
+    by_al = kb.get("by_anilist_id") or {}
+    by_mal = kb.get("by_mal_id") or {}
+    for q_name in candidates:
+        try:
+            r = _STREAM_SESSION.post(
+                "https://graphql.anilist.co",
+                json={"query": query, "variables": {"s": q_name}},
+                timeout=4,
+            )
+            if not r.ok:
+                continue
+            chars = (((r.json() or {}).get("data") or {}).get("Page") or {}).get("characters") or []
+            for ch in chars:
+                full_name = ((ch.get("name") or {}).get("full") or q_name).strip()
+                nodes = ((ch.get("media") or {}).get("nodes") or [])
+                for m in nodes:
+                    al_id = m.get("id")
+                    mal_id = m.get("idMal")
+                    it = by_al.get(int(al_id)) if al_id and int(al_id) in by_al else None
+                    if not it and mal_id and int(mal_id) in by_mal:
+                        it = by_mal[int(mal_id)]
+                    if not it:
+                        m_titles = m.get("title") or {}
+                        for mt in (m_titles.get("english"), m_titles.get("romaji")):
+                            if mt:
+                                it, _ = _find_exact_or_fuzzy_title(mt, kb["items"])
+                                if it:
+                                    break
+                    if it:
+                        return full_name, it
+        except Exception:
+            continue
+    return char_name, None
+
+
+def _vg_anime_entry_priority(it: dict) -> tuple:
+    """Rank canonical base TV series above 1-episode stubs, OVAs, or sequels when multiple entries match."""
+    t_low = ((it.get("title_english") or "") + " " + (it.get("title") or "")).lower()
+    ep_cnt = int(it.get("episode_count") or 0)
+    is_tv = 1 if (it.get("type") or "").upper() == "TV" else 0
+    is_sequel = 1 if re.search(r"\b(season\s*[2-9]|part\s*[2-9]|2nd season|3rd season|4th season|cour\s*[2-9]|final season|film|movie|ova|special|recap)\b", t_low) else 0
+    multi_ep = 1 if ep_cnt > 1 else 0
+    return (is_tv, multi_ep, 1 - is_sequel, min(ep_cnt, 500), int(it.get("popularity") or 0))
+
+
+def _vg_lookup_char_in_kb(char_label: str, kb: dict) -> tuple[str, str | None, object | None, float]:
+    """Resolve a WD-Tagger character label (e.g. 'sanji (one piece)') into display name and KuroAnime item."""
+    raw = char_label.strip().lower().replace("_", " ")
+    m_par = re.match(r"^(.+?)\s*\(([^()]+)\)\s*$", raw)
+    base_name = (m_par.group(1) if m_par else raw).strip()
+    series_hint = (m_par.group(2) if m_par else "").strip()
+
+    series_item = None
+    if series_hint:
+        clean_series = re.sub(r"[-_:]", " ", series_hint).strip()
+        series_item, _ = _find_exact_or_fuzzy_title(clean_series, kb["items"])
+
+    char_idx = kb.get("character_index") or {}
+    sorted_idx = _vg_get_sorted_char_index(kb)
+
+    clean_key = re.sub(r"[^a-z0-9\s]", " ", base_name).strip()
+    clean_key = re.sub(r"\s+", " ", clean_key)
+    toks = [t for t in clean_key.split() if len(t) >= 2] or clean_key.split()
+    sorted_key = " ".join(sorted(toks))
+    folded_sorted = " ".join(sorted(_vg_fold_romanization(t) for t in toks)) if toks else ""
+    folded_single = _vg_fold_romanization(toks[0]) if len(toks) == 1 else ""
+
+    hits = []
+    for k in (clean_key, " ".join(toks), sorted_key, folded_sorted, folded_single):
+        if not k:
+            continue
+        if k in char_idx:
+            hits.extend(char_idx[k][:8])
+        if k in sorted_idx:
+            hits.extend(sorted_idx[k][:8])
+
+    hits.sort(
+        key=lambda x: (1 if x[1] == "M" else 0, *_vg_anime_entry_priority(x[2])),
+        reverse=True,
+    )
+
+    if series_item and hits:
+        s_fran = series_item.get("franchise")
+        for cn, role, it in hits:
+            if it["anime_id"] == series_item["anime_id"] or (s_fran and it.get("franchise") == s_fran):
+                return cn, series_hint, it, 1.0
+
+    if series_item:
+        return base_name.title(), series_hint, series_item, 0.95
+
+    if hits:
+        return hits[0][0], None, hits[0][2], 0.9
+
+    return base_name.title(), series_hint or None, None, 0.0
+
+
+def _vg_predict_characters_topk(wd_out: dict, kb: dict, img_bytes: bytes | None = None, top_k: int = 5) -> list[dict]:
+    """Return top ranked distinct anime/character candidates from the trained AniList+Danbooru neural brain."""
+    brain = _vg_load_char_brain()
+    feats, meta = _load_char_visuals()
+    if not brain or not meta:
+        return []
+    tag_scores = wd_out.get("tag_scores") or [(t, 0.65) for t in (wd_out.get("tags") or [])]
+    if not tag_scores:
+        return []
+
+    import numpy as np
+    vmap = brain["vocab_map"]
+    idf = brain["idf"]
+    n_chars = brain["n_chars"]
+    q_map: dict[int, float] = {}
+    raw_tag_dict: dict[str, float] = {}
+
+    for lbl, conf in tag_scores:
+        cval = float(conf)
+        raw_tag_dict[lbl] = max(raw_tag_dict.get(lbl, 0.0), cval)
+        if lbl in vmap:
+            idx = vmap[lbl]
+            sig_mult = 1.35 if lbl in _VG_SIGNATURE_VISUAL_TAGS else 1.0
+            q_map[idx] = max(q_map.get(idx, 0.0), cval * sig_mult)
+        for alt_lbl, mult in _VG_HAIR_BRIDGE.get(lbl, ()):
+            if alt_lbl in vmap and raw_tag_dict.get(alt_lbl, 0.0) < cval * mult:
+                alt_idx = vmap[alt_lbl]
+                q_map[alt_idx] = max(q_map.get(alt_idx, 0.0), cval * mult)
+
+    if len(q_map) < 2:
+        return []
+
+    q_vec = np.zeros(len(idf), dtype=np.float32)
+    for ti, val in q_map.items():
+        q_vec[ti] = val * idf[ti]
+    q_norm = float(np.linalg.norm(q_vec))
+    if q_norm < 1e-6:
+        return []
+    q_vec /= q_norm
+
+    cos_sem = np.bincount(
+        brain["row_idx"],
+        weights=brain["data_f32"] * q_vec[brain["indices"]],
+        minlength=n_chars,
+    ).astype(np.float32)
+    cos_sem = cos_sem * brain["sparsity_scale"]
+
+    score = cos_sem.copy()
+
+    # Gender consistency gate
+    p_boy = raw_tag_dict.get("1boy", 0.0) + raw_tag_dict.get("male focus", 0.0)
+    p_girl = raw_tag_dict.get("1girl", 0.0) + raw_tag_dict.get("female focus", 0.0)
+    if p_boy >= 1.25 and raw_tag_dict.get("1girl", 0.0) < 0.25:
+        score = np.where(brain["gender"] == 2, score - 0.35, score)
+        score = np.where(brain["gender"] == 1, score + 0.04, score)
+    elif p_girl >= 1.25 and raw_tag_dict.get("1boy", 0.0) < 0.25:
+        score = np.where(brain["gender"] == 1, score - 0.35, score)
+        score = np.where(brain["gender"] == 2, score + 0.04, score)
+
+    # Hair-color affinity with warm/cool family tolerance
+    q_hair_exact = 0
+    q_hair_compat = 0
+    max_hair_p = 0.0
+    for htag, hbit in _VG_HAIR_BITS.items():
+        hp = raw_tag_dict.get(htag, 0.0)
+        if hp >= 0.40:
+            max_hair_p = max(max_hair_p, hp)
+            q_hair_exact |= hbit
+            q_hair_compat |= hbit
+            for alt_h, _ in _VG_HAIR_BRIDGE.get(htag, ()):
+                q_hair_compat |= _VG_HAIR_BITS.get(alt_h, 0)
+    if q_hair_exact:
+        hm = brain["hair_mask"]
+        has_exact = (hm & q_hair_exact) != 0
+        has_compat = (hm & q_hair_compat) != 0
+        score = np.where(has_exact, score + 0.11, np.where(has_compat, score + 0.05, score))
+        if max_hair_p >= 0.65:
+            score = np.where(~has_compat, score - 0.16, score)
+
+    # Visual portrait affinity tie-breaker (kept gentle so color tones never overwhelm semantic traits)
+    if img_bytes and feats is not None and len(feats) == n_chars:
+        try:
+            import cv2
+            im = cv2.imdecode(np.frombuffer(img_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+            dv = _extract_visual_descriptor(im)
+            if dv is not None:
+                cos_vis = feats @ dv
+                score = score + 0.05 * np.clip(cos_vis, 0.0, 1.0)
+        except Exception:
+            pass
+
+    score = score + 0.055 * brain["pop_bonus"] + 0.025 * brain["role"]
+
+    top_idxs = np.argsort(score)[::-1][:45]
+    by_al = kb.get("by_anilist_id") or {}
+    by_mal = kb.get("by_mal_id") or {}
+
+    def _resolve_meta_item(m_row: dict):
+        cands = []
+        if m_row.get("al") and int(m_row["al"]) in by_al:
+            cands.append(by_al[int(m_row["al"])])
+        if m_row.get("mal") and int(m_row["mal"]) in by_mal:
+            cands.append(by_mal[int(m_row["mal"])])
+        if m_row.get("t"):
+            t_it, _ = _find_exact_or_fuzzy_title(m_row["t"], kb["items"])
+            if t_it:
+                cands.append(t_it)
+        if not cands:
+            return None
+        cands.sort(key=_vg_anime_entry_priority, reverse=True)
+        return cands[0]
+
+    out: list[dict] = []
+    seen_fran: set[str] = set()
+    for raw_i in top_idxs:
+        idx_i = int(raw_i)
+        if float(cos_sem[idx_i]) < 0.17 or float(score[idx_i]) < 0.24:
+            continue
+        m_row = meta[idx_i]
+        matched_item = _resolve_meta_item(m_row)
+        if not matched_item:
+            continue
+        fran_key = str(matched_item.get("franchise") or matched_item["anime_id"])
+        if fran_key in seen_fran:
+            continue
+        seen_fran.add(fran_key)
+        conf_pct = min(0.95, max(0.45, 0.36 + float(score[idx_i]) * 0.72))
+        out.append({
+            "score": conf_pct,
+            "raw_score": float(score[idx_i]),
+            "cos_sem": float(cos_sem[idx_i]),
+            "character": m_row.get("n") or "Identified Character",
+            "characters_list": [m_row.get("n") or "Identified Character"],
+            "anime_title": _vg_title(matched_item),
+            "anilist_id": m_row.get("al"),
+            "mal_id": m_row.get("mal"),
+            "matched_item": matched_item,
+            "source": "vegeta-neural-brain",
+        })
+        if len(out) >= top_k:
+            break
+    return out
+
+
+def _vg_predict_character_from_brain(wd_out: dict, kb: dict, img_bytes: bytes | None = None) -> dict | None:
+    """Return top confident neural brain character prediction if it meets lock criteria."""
+    cands = _vg_predict_characters_topk(wd_out, kb, img_bytes=img_bytes, top_k=2)
+    if not cands:
+        return None
+    top = cands[0]
+    if top["cos_sem"] < 0.24 or top["raw_score"] < 0.34:
+        return None
+    return top
+
+
+def _vg_resolve_wd_results(wd_out: dict, kb: dict, img_bytes: bytes | None = None) -> dict | None:
+    """Resolve WD-Tagger character & tag predictions into a structured KuroAnime visual match."""
+    if not wd_out:
+        return None
+    raw_chars = wd_out.get("characters") or []
+    tags = wd_out.get("tags") or []
+
+    votes: dict[int, dict] = {}
+    detected_names: list[tuple[str, float]] = []
+    unresolved: list[tuple[str, float]] = []
+
+    for c in raw_chars[:8]:
+        lbl = c.get("label") or ""
+        conf = float(c.get("confidence") or 0.0)
+        if not lbl or conf < 0.25:
+            continue
+        disp_name, s_hint, it, rel_w = _vg_lookup_char_in_kb(lbl, kb)
+        if it is not None:
+            aid = it["anime_id"]
+            bucket = votes.setdefault(aid, {"item": it, "score": 0.0, "max_conf": 0.0, "chars": []})
+            bucket["score"] += conf * max(rel_w, 0.8)
+            bucket["max_conf"] = max(bucket["max_conf"], conf)
+            if disp_name not in bucket["chars"]:
+                bucket["chars"].append(disp_name)
+            detected_names.append((disp_name, conf))
+        elif conf >= 0.45 and len(unresolved) < 2:
+            unresolved.append((disp_name, conf))
+
+    # AniList GraphQL fallback ONLY if no strong local match locked yet
+    best_local = max((v["max_conf"] for v in votes.values()), default=0.0)
+    if best_local < 0.70 and unresolved:
+        for ch_name, conf in unresolved:
+            al_name, it = _vg_anilist_char_lookup(ch_name, kb)
+            if it is not None:
+                aid = it["anime_id"]
+                bucket = votes.setdefault(aid, {"item": it, "score": 0.0, "max_conf": 0.0, "chars": []})
+                bucket["score"] += conf
+                bucket["max_conf"] = max(bucket["max_conf"], conf)
+                if al_name not in bucket["chars"]:
+                    bucket["chars"].append(al_name)
+                detected_names.append((al_name, conf))
+
+    best_char_match = None
+    top_candidates: list[dict] = []
+    seen_fran: set[str] = set()
+
+    if votes:
+        ranked = sorted(
+            votes.values(),
+            key=lambda v: (v["score"], v["max_conf"], v["item"].get("popularity") or 0),
+            reverse=True,
+        )
+        for v_entry in ranked[:4]:
+            v_it = v_entry["item"]
+            fk = str(v_it.get("franchise") or v_it["anime_id"])
+            if fk in seen_fran:
+                continue
+            seen_fran.add(fk)
+            cand_obj = {
+                "score": min(0.99, max(v_entry["max_conf"], min(0.98, v_entry["score"]))),
+                "character": v_entry["chars"][0] if v_entry["chars"] else "Identified Character",
+                "characters_list": v_entry["chars"][:6],
+                "anime_title": _vg_title(v_it),
+                "anilist_id": v_it.get("anilist_id"),
+                "mal_id": v_it.get("mal_id"),
+                "matched_item": v_it,
+                "source": wd_out.get("engine") or "wd-tagger",
+            }
+            top_candidates.append(cand_obj)
+        if top_candidates and (ranked[0]["score"] >= 0.45 or ranked[0]["max_conf"] >= 0.45):
+            best_char_match = top_candidates[0]
+
+    brain_cands = _vg_predict_characters_topk(wd_out, kb, img_bytes=img_bytes, top_k=5)
+    for bc in brain_cands:
+        bc_it = bc.get("matched_item")
+        fk = str((bc_it or {}).get("franchise") or (bc_it or {}).get("anime_id") or "")
+        if fk and fk not in seen_fran:
+            seen_fran.add(fk)
+            top_candidates.append(bc)
+
+    if not best_char_match and brain_cands:
+        top_bc = brain_cands[0]
+        if top_bc.get("cos_sem", 0.0) >= 0.24 and top_bc.get("raw_score", 0.0) >= 0.34:
+            best_char_match = top_bc
+            detected_names = [(top_bc["character"], top_bc["score"])]
+
+    if tags:
+        # Check distinctive franchise-specific tags for additional anime hints
+        sig_tags = [t for t in tags if t not in _VG_GENERIC_WD_TAGS and not re.match(r"^\d+(?:boy|girl)s?$", t)]
+        tag_cands = _vg_identify_scene_candidates(" ".join(sig_tags[:10]), kb["items"], kb=kb, limit=3) if len(sig_tags) >= 3 else []
+        for t_row in tag_cands:
+            t_score, t_it = t_row[0], t_row[1]
+            fk = str(t_it.get("franchise") or t_it["anime_id"])
+            if t_score >= 28.0 and fk not in seen_fran:
+                seen_fran.add(fk)
+                tag_obj = {
+                    "score": min(0.84, 0.52 + t_score / 120.0),
+                    "character": f"Visual motifs ({', '.join(sig_tags[:3])})",
+                    "characters_list": [],
+                    "anime_title": _vg_title(t_it),
+                    "matched_item": t_it,
+                    "source": "wd-tags-scene",
+                }
+                top_candidates.append(tag_obj)
+                if not best_char_match and t_score >= 38.0:
+                    best_char_match = tag_obj
+
+    return {
+        "best_char_match": best_char_match,
+        "top_candidates": top_candidates[:5],
+        "vision_characters": detected_names[:6],
+        "vision_tags": [t for t in tags[:14] if t not in {"english text", "fake screenshot"}],
+        "vision_engine": wd_out.get("engine"),
+    }
+
+
+def _vegeta_reverse_image_search(image_base64: str, kb: dict, use_remote_vision: bool = True) -> dict:
+    """Google-Lens anime reverse search: 3-view trace.moe + poster dHash + dual WD-Tagger + AniList/Danbooru Neural Brain."""
     if not image_base64:
         return None
     clean_b64 = image_base64
@@ -2669,78 +4036,222 @@ def _vegeta_reverse_image_search(image_base64: str, kb: dict) -> dict:
         return None
 
     try:
-        import urllib.request as _urllib_req
-        cropped_bytes = _extract_artwork_crop(img_bytes)
-        search_bytes = cropped_bytes if cropped_bytes else img_bytes
+        # Reject solid blank / nearly blank frames to avoid trace.moe fade-to-black false positives
+        flipped_bytes = None
+        try:
+            import cv2 as _cv2
+            import numpy as _np
+            _arr = _np.frombuffer(img_bytes, dtype=_np.uint8)
+            _im_bgr = _cv2.imdecode(_arr, _cv2.IMREAD_COLOR)
+            if _im_bgr is not None and _im_bgr.size > 0:
+                _im = _cv2.cvtColor(_im_bgr, _cv2.COLOR_BGR2GRAY)
+                if float(_np.std(_im)) < 4.0:
+                    return {"similarity": 0.0, "confident": False, "matched_item": None, "best_char_match": None, "top_candidates": [], "vision_tags": []}
+                # Horizontally mirrored probe catches TikTok / Instagram copyright-flipped edits
+                _ok_f, _buf_f = _cv2.imencode(".jpg", _cv2.flip(_im_bgr, 1), [int(_cv2.IMWRITE_JPEG_QUALITY), 88])
+                if _ok_f:
+                    flipped_bytes = _buf_f.tobytes()
+        except Exception:
+            pass
 
-        def _query_trace_moe(payload_bytes: bytes) -> list[dict]:
-            req = _urllib_req.Request(
-                "https://api.trace.moe/search",
-                data=payload_bytes,
-                headers={
-                    "Content-Type": "image/jpeg",
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-                },
-            )
-            with _urllib_req.urlopen(req, timeout=9) as res:
-                data = json.loads(res.read().decode("utf-8"))
-                return data.get("result") or []
+        raw_jpg = _vg_prepare_vision_jpeg(img_bytes, max_dim=960)
+        cropped_bytes = _extract_artwork_crop(raw_jpg)
 
-        results = _query_trace_moe(search_bytes)
+        # Query trace.moe concurrently with raw + artwork-cropped + horizontally flipped frames
+        probe_list = [raw_jpg]
+        if cropped_bytes:
+            probe_list.insert(0, cropped_bytes)
+        if flipped_bytes:
+            probe_list.append(flipped_bytes)
+
+        all_results: list[dict] = []
+        if len(probe_list) > 1:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=len(probe_list)) as pool:
+                futs = [pool.submit(_vg_query_trace_moe, b) for b in probe_list]
+                for f in futs:
+                    try:
+                        all_results.extend(f.result() or [])
+                    except Exception:
+                        pass
+        else:
+            try:
+                all_results.extend(_vg_query_trace_moe(probe_list[0]) or [])
+            except Exception as err:
+                print(f"trace.moe search error: {err}")
+
+        all_results.sort(key=lambda x: float(x.get("similarity") or 0.0), reverse=True)
         by_al = kb.get("by_anilist_id", {})
-        best_sim = float(results[0].get("similarity") or 0.0) if results else 0.0
+        best_sim = float(all_results[0].get("similarity") or 0.0) if all_results else 0.0
 
-        # Only accept high-confidence (>= 0.87) trace.moe episode frame locks
+        def _resolve_trace_item(cand: dict):
+            al_id = cand.get("anilist")
+            filename = cand.get("filename") or ""
+            m_it = by_al.get(int(al_id)) if al_id and int(al_id) in by_al else None
+            if not m_it and filename:
+                clean_fn = re.sub(r"\[.*?\]|\(.*?\)|_|\.mp4|\.mkv|\d{3,4}p|x264|AAC", " ", filename, flags=re.I)
+                clean_fn = re.sub(r"-\s*\d+.*$", "", clean_fn).strip()
+                if clean_fn:
+                    m_it, _ = _find_exact_or_fuzzy_title(clean_fn, kb["items"])
+            return m_it
+
+        # Collect top deduplicated trace.moe candidates (>= 0.62 similarity)
+        trace_candidates: list[dict] = []
+        seen_tr_fran: set[str] = set()
+        for cand in all_results[:8]:
+            tsim = float(cand.get("similarity") or 0.0)
+            if tsim < 0.62:
+                continue
+            t_it = _resolve_trace_item(cand)
+            if not t_it:
+                continue
+            fk = str(t_it.get("franchise") or t_it["anime_id"])
+            if fk in seen_tr_fran:
+                continue
+            seen_tr_fran.add(fk)
+            trace_candidates.append({
+                "score": tsim,
+                "episode": cand.get("episode") or 1,
+                "from_seconds": float(cand.get("from") or 0.0),
+                "anime_title": _vg_title(t_it),
+                "matched_item": t_it,
+                "source": "trace.moe",
+            })
+
+        # High-confidence (>= 0.87) trace.moe episode frame lock
         if best_sim >= 0.87:
-            for cand in results[:3]:
+            for cand in all_results[:4]:
                 similarity = float(cand.get("similarity") or 0.0)
                 if similarity < 0.87:
                     continue
-                al_id = cand.get("anilist")
-                episode = cand.get("episode") or 1
-                from_sec = float(cand.get("from") or 0.0)
-                filename = cand.get("filename") or ""
-
-                matched_item = None
-                if al_id and int(al_id) in by_al:
-                    matched_item = by_al[int(al_id)]
-
-                if not matched_item and filename:
-                    clean_fn = re.sub(r"\[.*?\]|\(.*?\)|_|\.mp4|\.mkv|\d{3,4}p|x264|AAC", " ", filename, flags=re.I)
-                    clean_fn = re.sub(r"-\s*\d+.*$", "", clean_fn).strip()
-                    if clean_fn:
-                        matched_item, _ = _find_exact_or_fuzzy_title(clean_fn, kb["items"])
-
+                matched_item = _resolve_trace_item(cand)
                 if matched_item:
                     return {
                         "similarity": similarity,
                         "confident": True,
-                        "anilist_id": al_id,
-                        "episode": episode,
-                        "from_seconds": from_sec,
-                        "filename": filename,
+                        "anilist_id": cand.get("anilist"),
+                        "episode": cand.get("episode") or 1,
+                        "from_seconds": float(cand.get("from") or 0.0),
+                        "filename": cand.get("filename") or "",
                         "matched_item": matched_item,
                         "char_matches": [],
+                        "top_candidates": trace_candidates[:4],
+                        "trace_candidates": trace_candidates[:3],
                         "cropped": bool(cropped_bytes),
                     }
 
-        # Fallback to MAL/AniList Character Portrait Visual Index
+        # Tier 2: Fast local Cover/Poster Lens + Strict Official Portrait Lock
+        search_bytes = cropped_bytes if cropped_bytes else raw_jpg
+        poster_matches = _match_poster_visual(search_bytes, kb, top_k=3)
+        top_poster = poster_matches[0] if poster_matches else None
+        second_poster = poster_matches[1] if len(poster_matches) > 1 else None
+        poster_margin = (top_poster["score"] - (second_poster["score"] if second_poster else 0.0)) if top_poster else 0.0
+        poster_lock = None
+        if top_poster and (
+            (top_poster["score"] >= 0.89 and poster_margin >= 0.03)
+            or (top_poster.get("dhash_sim", 0.0) >= 0.88 and top_poster.get("cos", 0.0) >= 0.80)
+        ):
+            poster_lock = {
+                "score": min(0.98, max(top_poster["score"], 0.88)),
+                "character": "Official Poster / Key Visual",
+                "characters_list": [],
+                "anime_title": top_poster["anime_title"],
+                "matched_item": top_poster["matched_item"],
+                "source": "poster-lens",
+            }
+
         char_matches = _match_character_visual(search_bytes, kb, top_k=3)
         top_char = char_matches[0] if char_matches else None
+        second_char = char_matches[1] if len(char_matches) > 1 else None
+        char_margin = (top_char["score"] - (second_char["score"] if second_char else 0.0)) if top_char else 0.0
+        # Only trust raw visual portrait histogram alone when near-identical official crop (high score + clear margin)
+        local_char_lock = top_char if (top_char and top_char["score"] >= 0.945 and char_margin >= 0.045) else None
+
+        # Tier 3: Zero-key AI Anime Vision (always scan raw_jpg + cropped if helpful)
+        vision_res = None
+        if not poster_lock and not local_char_lock and use_remote_vision:
+            wd_raw = _vg_hf_wd_tagger_identify(raw_jpg)
+            vision_res = _vg_resolve_wd_results(wd_raw, kb, img_bytes=raw_jpg)
+            if (not vision_res or not vision_res.get("best_char_match")) and cropped_bytes:
+                wd_crop = _vg_hf_wd_tagger_identify(cropped_bytes)
+                crop_res = _vg_resolve_wd_results(wd_crop, kb, img_bytes=cropped_bytes)
+                if crop_res and (crop_res.get("best_char_match") or not vision_res):
+                    vision_res = crop_res
+
+        best_char_match = poster_lock or local_char_lock
+        if not best_char_match and vision_res and vision_res.get("best_char_match"):
+            best_char_match = vision_res["best_char_match"]
+
+        # Build unified ranked Lens candidate list across all active visual engines
+        merged_cands: list[dict] = []
+        seen_c_fran: set[str] = set()
+        for src_list in (
+            ([best_char_match] if best_char_match else []),
+            (vision_res or {}).get("top_candidates") or [],
+            [p for p in poster_matches[:2] if p.get("score", 0.0) >= 0.72],
+            [t for t in trace_candidates[:2] if t.get("score", 0.0) >= 0.66],
+        ):
+            for c_obj in src_list:
+                c_it = (c_obj or {}).get("matched_item")
+                if not c_it:
+                    continue
+                fk = str(c_it.get("franchise") or c_it["anime_id"])
+                if fk in seen_c_fran:
+                    continue
+                seen_c_fran.add(fk)
+                merged_cands.append(c_obj)
+
+        # Cross-verify mid-confidence trace.moe (0.78 - 0.87) with vision/poster agreement
+        weak_trace_item = _resolve_trace_item(all_results[0]) if all_results else None
+        if weak_trace_item and best_sim >= 0.78:
+            agrees = False
+            for mc in merged_cands[:3]:
+                mc_it = mc.get("matched_item")
+                if mc_it and (mc_it["anime_id"] == weak_trace_item["anime_id"] or (
+                    mc_it.get("franchise") and mc_it.get("franchise") == weak_trace_item.get("franchise")
+                )):
+                    agrees = True
+                    break
+            if agrees:
+                return {
+                    "similarity": best_sim,
+                    "confident": True,
+                    "anilist_id": all_results[0].get("anilist"),
+                    "episode": all_results[0].get("episode") or 1,
+                    "from_seconds": float(all_results[0].get("from") or 0.0),
+                    "filename": all_results[0].get("filename") or "",
+                    "matched_item": weak_trace_item,
+                    "best_char_match": best_char_match,
+                    "char_matches": char_matches,
+                    "poster_matches": poster_matches,
+                    "top_candidates": merged_cands[:5],
+                    "trace_candidates": trace_candidates[:3],
+                    "vision_characters": (vision_res or {}).get("vision_characters") or [],
+                    "vision_tags": (vision_res or {}).get("vision_tags") or [],
+                    "vision_engine": (vision_res or {}).get("vision_engine"),
+                    "cropped": bool(cropped_bytes),
+                }
+
         return {
             "similarity": best_sim,
             "confident": False,
-            "anilist_id": results[0].get("anilist") if results else None,
-            "episode": (results[0].get("episode") or 1) if results else 1,
-            "from_seconds": float(results[0].get("from") or 0.0) if results else 0.0,
-            "filename": (results[0].get("filename") or "") if results else "",
+            "anilist_id": all_results[0].get("anilist") if all_results else None,
+            "episode": (all_results[0].get("episode") or 1) if all_results else 1,
+            "from_seconds": float(all_results[0].get("from") or 0.0) if all_results else 0.0,
+            "filename": (all_results[0].get("filename") or "") if all_results else "",
             "matched_item": None,
             "char_matches": char_matches,
-            "best_char_match": top_char if (top_char and top_char["score"] >= 0.86) else None,
+            "poster_matches": poster_matches,
+            "best_char_match": best_char_match,
+            "top_candidates": merged_cands[:5],
+            "trace_candidates": trace_candidates[:3],
+            "vision_characters": (vision_res or {}).get("vision_characters") or [],
+            "vision_tags": (vision_res or {}).get("vision_tags") or [],
+            "vision_engine": (vision_res or {}).get("vision_engine"),
             "cropped": bool(cropped_bytes),
         }
     except Exception as err:
-        print(f"trace.moe search error: {err}")
+        print(f"Reverse image search error: {err}")
         return None
 
 
@@ -2819,6 +4330,8 @@ def _detect_play_intent(user_msg: str, items: list, user_context: dict = None) -
     # ("what should i watch" / "watch order of naruto" must not auto-play anything)
     if re.match(r"^(?:\W*)(?:please\s+|can you\s+|could you\s+|vegeta\W*|let'?s\s+|i want to\s+|i wanna\s+)*watch\s+order\b", msg_low):
         return None
+    if re.search(r"\b(?:add|ad|put|save|bookmark)\b.{0,80}\b(?:my\s+|ad\s+)?(?:list|watchlist|watch\s*list|library|libary|collection|favorites|favourites|saved)\b", msg_low):
+        return None
     if not re.match(r"^(?:\W*)(?:please\s+|can you\s+|could you\s+|vegeta\W*|let'?s\s+|i want to\s+|i wanna\s+|agentic\s+)*(auto[- ]?play:?|auto[- ]?launch:?|autoplay:?|play|start|watch|stream|put on|launch|resume|continue)\b", msg_low):
         return None
 
@@ -2868,44 +4381,209 @@ def _detect_play_intent(user_msg: str, items: list, user_context: dict = None) -
     return None
 
 
-def _find_by_plot_description(msg_low: str, items: list) -> tuple:
-    """Identify an anime from a story background / plot description across both servers."""
+_VG_SHORT_SCENE_WORDS = {
+    "box", "dog", "cat", "arm", "leg", "eye", "fox", "god", "war", "lab", "gun",
+    "ice", "ant", "orb", "elf", "orc", "pig", "sao", "odm", "nen", "eva", "red",
+    "son", "mom", "dad", "boy", "man", "nun", "spy", "ink", "key", "fog", "bow",
+    "axe", "bat", "rat", "owl", "ape", "bug", "bee", "mud", "ash", "sao", "jjk",
+    "aot", "fma", "hxh", "opm", "mha", "dbz", "dbs",
+}
+
+_VG_PLOT_STOPWORDS = {
+    "anime", "show", "series", "story", "background", "character", "characters",
+    "main", "protagonist", "hero", "guy", "boy", "girl", "man", "woman", "person",
+    "people", "world", "power", "powers", "gets", "become", "becomes", "became",
+    "wants", "finds", "found", "lives", "live", "where", "about", "forgot", "name",
+    "remember", "called", "which", "there", "scene", "episode", "season", "part",
+    "movie", "film", "watch", "watched", "seen", "looking", "search", "find",
+    "tell", "know", "explain", "explained", "happens", "happened", "starts",
+    "begins", "start", "begin", "someone", "somebody", "everyone", "everybody",
+    "thing", "things", "into", "from", "with", "without", "after", "before",
+    "while", "when", "that", "this", "what", "whats", "who", "whom", "whose",
+    "have", "has", "had", "does", "did", "done", "make", "makes", "made", "take",
+    "takes", "took", "give", "gives", "gave", "goes", "went", "gone", "come",
+    "comes", "came", "like", "just", "very", "really", "only", "also", "even",
+    "back", "down", "over", "under", "again", "then", "than", "other", "another",
+    "first", "second", "third", "last", "next", "some", "many", "much", "more",
+    "most", "good", "best", "great", "little", "young", "high", "year", "years",
+    "time", "days", "life", "friend", "friends", "fight", "fights", "fighting",
+}
+
+
+def _vg_stem_word(w: str) -> str:
+    w = w.strip("'")
+    if len(w) <= 3:
+        return w
+    if w.endswith("ies") and len(w) > 4:
+        return w[:-3] + "y"
+    if w.endswith("ves") and len(w) > 4:
+        return w[:-3] + "f"
+    for suf in ("ation", "ition", "ment", "ness", "ingly", "edly", "ting", "ning", "ring", "ling", "ing", "ed", "es", "s"):
+        if w.endswith(suf) and len(w) - len(suf) >= 3:
+            stem = w[:-len(suf)]
+            if len(stem) >= 3 and stem[-1] == stem[-2] and stem[-1] not in ("s", "l", "z"):
+                stem = stem[:-1]
+            return stem
+    return w
+
+
+def _vg_stem_tokens(text: str, keep_stopwords: bool = False) -> list:
+    if not text:
+        return []
+    raw = re.findall(r"[a-z0-9']{3,}", text.lower())
+    out = []
+    for w in raw:
+        w_clean = w.strip("'")
+        if len(w_clean) < 3:
+            continue
+        if len(w_clean) == 3 and w_clean not in _VG_SHORT_SCENE_WORDS and not w_clean.isdigit():
+            continue
+        if not keep_stopwords and w_clean in _VG_PLOT_STOPWORDS:
+            continue
+        st = _vg_stem_word(w_clean)
+        if not keep_stopwords and st in _VG_PLOT_STOPWORDS:
+            continue
+        out.append(st)
+    return out
+
+
+_VG_SCENE_CONCEPT_EXPANSIONS = [
+    (r"\b(wooden box|carries? (?:his )?(?:demon )?sister|sister in a box|bamboo muzzle|sun breathing|water breathing|hinokami)\b", "nezuko tanjiro kamado kimetsu demon slayer"),
+    (r"\b(writes? (?:their )?names?|book that kills|death book|kills? criminals|apple shinigami|god of death notebook)\b", "notebook shinigami ryuk kira light yagami lawliet death note"),
+    (r"\b(eats? (?:a )?(?:cursed|rotted)?\s*finger|twenty fingers|white hair blindfold|hollow purple|infinite void|malevolent shrine)\b", "sukuna yuji itadori gojo satoru megumi jujutsu kaisen cursed"),
+    (r"\b(loses? (?:his )?arm and leg|brother(?:'s)? soul in armor|suit of armor brother|bring (?:their )?(?:dead )?(?:mom|mother) back|human transmutation)\b", "edward alphonse elric automail philosopher stone fullmetal alchemist"),
+    (r"\b(three (?:giant )?walls|giant naked|eats? his (?:mom|mother)|bites? (?:his )?hand to transform|omni[- ]?directional|3d maneuver|rumbling)\b", "eren yeager mikasa levi titan wall maria scout regiment shingeki"),
+    (r"\b(weakest (?:e[- ]?rank )?hunter|double dungeon|statue smiles?|shadow army|says? arise|system player level up)\b", "sung jinwoo shadow monarch igris arise solo leveling"),
+    (r"\b(chainsaw dog|pulls? (?:a )?cord on (?:his )?chest|heart replaced by (?:his )?dog|gun devil|control devil)\b", "denji pochita makima power aki chainsaw man"),
+    (r"\b(bald (?:hero|guy)|defeats? (?:everyone|enemies|monsters) in one punch|100 push[- ]?ups|cyborg disciple)\b", "saitama genos hero association one punch man"),
+    (r"\b(dies? and (?:resets?|loops?|comes? back|restarts?)|time loop when he dies|return by death|blue haired maid)\b", "subaru natsuki emilia rem return by death re zero"),
+    (r"\b(microwave time|texts? to the past|gel banana|mad scientist lab coat|worldline divergence)\b", "okabe rintaro kurisu makise mayuri steins gate"),
+    (r"\b(trapped in (?:a )?(?:vr|virtual reality|mmorpg|video)[\w\s]*|die in (?:the )?game|dying in (?:the )?game|100 floors|dual blades|nervegear)\b", "kirito asuna aincrad nervegear sword art online"),
+    (r"\b(brain surgeon|saves? a (?:young )?boy instead of (?:the )?mayor|boy grows up to be a (?:serial killer|monster|psychopath))\b", "tenma johan liebert anna monster surgeon"),
+    (r"\b(alien (?:worm|parasite) in (?:his )?(?:right )?hand|hand talks|hand turns into blades)\b", "shinichi izumi migi parasyte kiseijuu"),
+    (r"\b(everyone turned to stone|petrified for 3700 years|nitric acid|revival fluid|count seconds)\b", "senku ishigami taiju stone world dr stone"),
+    (r"\b(pink hair.*horns|two small horns|invisible.*(?:hands|arms|vectors)|escapes? (?:a )?(?:research )?lab|diclonius)\b", "lucy nyu kouta diclonius vectors elfen lied"),
+    (r"\b(piano prodigy|can'?t hear (?:his )?piano|blonde violinist|dies in spring|surgery letter)\b", "kousei arima kaori miyazono piano violin your lie in april"),
+    (r"\b(deaf girl|bullied in elementary|hearing aids?|learns? sign language|redeem himself)\b", "shoya ishida shouko nishimiya deaf silent voice koe no katachi"),
+    (r"\b(swap(?:ping)? bodies|boy in tokyo girl in countryside|comet hits town|red braided cord)\b", "taki tachibana mitsuha miyamizu comet body swap your name kimi no na wa"),
+    (r"\b(orphanage.*(?:demons|livestock|farm|food|neck|tattoo)|numbers? tattooed on.*neck|grace field|mama isabella)\b", "emma norman ray isabella grace field promised neverland"),
+    (r"\b(yellow octopus teacher|blow up the moon|mach 20|class 3[- ]e|assassinate their teacher)\b", "korosensei nagisa karma assassination classroom ansatsu"),
+    (r"\b(cooking battles|clothes explode when eating|culinary academy|elite ten)\b", "soma yukihira erina totsuki shokugeki food wars"),
+    (r"\b(gambling school|housepet system|compulsive gambler girl|student council president)\b", "yumeko jabami mary kirari kakegurui"),
+    (r"\b(bar after death|play bar games to judge souls|mannequin bodies|arbiter bartender)\b", "decim chiyuki quindecim death parade"),
+    (r"\b(giant hole|curse of the abyss|ascending causes bleeding|robot boy|white whistle)\b", "riko reg nanachi ozen made in abyss"),
+    (r"\b(immortal orb|becomes a rock then a wolf then a boy|nameless boy in snow)\b", "fushi march gugu parona to your eternity fumetsu"),
+    (r"\b(fake family|spy father|assassin mother|telepath daughter|mind reader girl|forger)\b", "loid yor anya bond forger spy x family"),
+    (r"\b(no magic|muscles instead of magic|creampuffs|hogwarts parody|punches spells)\b", "mash burnedead finn lance easton mashle"),
+    (r"\b(aliens and ghosts|lose his balls|golden ball|turbo granny|occult boy gyaru girl)\b", "momo ayase okarun ken takakura turbo granny dan da dan"),
+    (r"\b(cleanup crew|eats a small kaiju|32 year old|transforms into a kaiju|defense force)\b", "kafka hibino mina ashiro reno kaiju no 8"),
+    (r"\b(viking boy|father killed by mercenaries|travels with his father's killer|i have no enemies)\b", "thorfinn askeladd thors canute vinland saga"),
+    (r"\b(giant slabs? of iron|black swordsman|band of the hawk|brand of sacrifice|eclipse betrayal)\b", "guts griffith casca puck berserk"),
+    (r"\b(blind swordsman|prosthetic limbs|demons stole his body parts|gets his body back when killing demons)\b", "hyakkimaru dororo tahomaru daigo"),
+    (r"\b(prosthetic metal arms|writes? letters for people|what does i love you mean|major gilbert)\b", "violet evergarden gilbert hodgins auto memory doll"),
+    (r"\b(apothecary girl|kidnapped into imperial palace|tastes? poison|freckles|eunuch jinshi)\b", "maomao jinshi apothecary diaries kusuriya"),
+    (r"\b(sister eaten by a red dragon|cook and eat dungeon monsters|dwarf chef|elf magemarcille)\b", "laios marcille chilchuk senshi falin delicious in dungeon"),
+    (r"\b(soccer prison|300 strikers|egoist striker|eliminated from national team)\b", "yoichi isagi bachira nagi rin ego blue lock"),
+    (r"\b(goes back to elementary school|1988|save classmate from kidnapper|revival butterfly)\b", "satoru fujinuma kayo hinazuki airi erased boku dake"),
+    (r"\b(trapped in skeleton body|guild base nazarick|undead overlord|npc guardians)\b", "ainz ooal gown momonga albedo shalltear overlord"),
+    (r"\b(elf mage lives for thousands of years|after defeating the demon king|hero himmel dies of old age)\b", "frieren fern stark himmel heiter beyond journey"),
+    (r"\b(eye power to command anyone|britannia empire|masked rebel zero|mecha knightmare)\b", "lelouch vi britannia suzaku ccallen code geass"),
+    (r"\b(false accusation|shield hero|cannot use weapons|raccoon girl slave|four cardinal heroes)\b", "naofumi iwatani raphtalia filo shield hero"),
+    (r"\b(pretends to be a background mob|secret cult turns out to be real|i am atomic)\b", "cid kagenou shadow alpha delta eminence in shadow"),
+    (r"\b(boy sold to a demon by his parents|becomes demon grandson|demon school babyls)\b", "iruma suzuki sullivan opera clara welcome to demon school"),
+    (r"\b(white room genius|manipulates from the shadows|class d|island exam points)\b", "kiyotaka ayanokoji suzune horikita kei classroom of the elite"),
+    (r"\b(boy born without magic|five leaf grimoire|anti magic sword|rival yuno|wizard king)\b", "asta yuno noelle yami black clover"),
+    (r"\b(coffee shop ghouls|date tries to eat him|steel beams organ transplant|one eyed ghoul)\b", "ken kaneki touka rize anteiku kagune tokyo ghoul"),
+    (r"\b(military spine implant|sandevistan|moon promise|arasaka night city)\b", "david martinez lucy rebecca maine cyberpunk edgerunners"),
+    (r"\b(doctor reincarnated as his favorite idol's twin baby|idol murdered at door|star eyes revenge)\b", "aqua ruby ai hoshino kana akane oshi no ko"),
+    (r"\b(stabbed on the street|reincarnated as a blind slime|predator skill|goblin village|veldora)\b", "rimuru tempest veldora shion benimaru slime datta ken"),
+    (r"\b(shut[- ]?in dies saving teenagers|reincarnated as a baby|roxy water magic tutor|greyrat)\b", "rudeus greyrat roxy sylphiette eris mushoku tensei"),
+    (r"\b(rubber pirate|straw hat|eats gum gum fruit|devil fruit|pirate king)\b", "luffy zoro nami sanji straw hat one piece"),
+    (r"\b(fox demon sealed inside|outcast ninja boy|hokage|sharingan clan massacre)\b", "naruto uzumaki sasuke uchiha kakashi itachi"),
+    (r"\b(sees ghosts|shinigami gives him her powers|hollow mask|soul society rescue|zanpakuto)\b", "ichigo kurosaki rukia aizen byakuya bleach"),
+]
+
+
+def _vg_is_scene_or_plot_query(msg_low: str) -> bool:
+    if not msg_low:
+        return False
+    # Never hijack explicit voice-actor/seiyuu or studio queries as plot descriptions
+    if re.search(r"\b(voice\s+actor|seiyuu|who\s+voice[ds]?|voiced?\s*(?:by|in|for|of)?|voices|voicing|studio|animated\s+by)\b", msg_low):
+        return False
+    # Explicit identification triggers
+    if any(k in msg_low for k in [
+        "what is that anime", "what's that anime", "whats that anime", "which anime", "forgot the name",
+        "anime where", "show where", "the one where", "name of the anime", "what anime", "anime about",
+        "what is the anime", "what's the anime", "cant remember", "can't remember", "story where",
+        "background story", "plot is", "about a guy", "about a boy", "about a girl", "about a man",
+        "about a woman", "there is a scene", "there's a scene", "theres a scene", "scene where",
+        "i remember a scene", "i saw a clip", "saw a reel", "saw a tiktok", "saw a short",
+        "help me find", "find this anime", "identify this anime", "what show is", "which show is",
+        "in this anime", "the main character is", "mc is a", "mc gets", "mc has", "boy who", "girl who",
+        "guy who", "man who", "woman who", "starts with a", "episode where", "scene in which",
+    ]):
+        return True
+    # Also detect natural narrative descriptions (e.g. "a boy carries his demon sister in a box")
+    if re.search(r"\b(?:(?:a|the|an|two|three|ten thousand)\s+)?(boy|girl|guy|man|woman|kid|kids|children|players|brothers|siblings|orphans|hunters|student|high schooler|doctor|surgeon|prince|princess|knight|mage|hunter|assassin|spy|pirate|ninja|swordsman|orphan|detective|scientist)\b", msg_low):
+        if len(re.findall(r"[a-z0-9']{3,}", msg_low)) >= 5:
+            return True
+    # Or if any concept expansion matches
+    for pat, _ in _VG_SCENE_CONCEPT_EXPANSIONS:
+        if re.search(pat, msg_low):
+            return True
+    return False
+
+
+def _vg_identify_scene_candidates(msg_low: str, items: list, kb: dict = None, limit: int = 4) -> list:
+    """Rank anime across both servers by scene/plot/character/tag/episode description using concept expansion + IDF-weighted stemmed BM25."""
+    if not msg_low or not items:
+        return []
+
+    expanded_parts = [msg_low]
+    concept_boost_terms = set()
+    for pat, exp_str in _VG_SCENE_CONCEPT_EXPANSIONS:
+        if re.search(pat, msg_low):
+            expanded_parts.append(exp_str)
+            for t in _vg_stem_tokens(exp_str):
+                concept_boost_terms.add(t)
+
+    # Check explicit plot signatures first
     plot_signatures = [
-        ("slime", ["slime", "reincarnated as a slime", "rimuru", "tempest"], "That Time I Got Reincarnated as a Slime"),
-        ("death note", ["notebook", "write names", "shinigami", "ryuk", "kira", "l lawliet"], "Death Note"),
-        ("attack on titan", ["titans", "giant humanoid", "walls", "scout regiment", "eren", "wall maria", "odm gear"], "Attack on Titan"),
-        ("demon slayer", ["bamboo muzzle", "nezuko", "tanjiro", "breathing technique", "demon slayer corps", "hashira"], "Demon Slayer"),
-        ("jujutsu kaisen", ["eats a finger", "cursed spirit", "sukuna", "gojo", "domain expansion", "yuji itadori"], "Jujutsu Kaisen"),
-        ("one punch man", ["one punch", "bald hero", "defeats everyone easily", "saitama", "genos", "hero association"], "One Punch Man"),
-        ("sword art online", ["virtual reality", "trapped in a game", "die in game", "die in real life", "kirito", "nervegear", "aincrad"], "Sword Art Online"),
-        ("fullmetal alchemist", ["human transmutation", "two brothers", "arm and leg", "alchemist", "philosopher stone", "elric", "state alchemist"], "Fullmetal Alchemist: Brotherhood"),
+        ("slime", ["slime", "reincarnated as a slime", "rimuru", "tempest", "veldora"], "That Time I Got Reincarnated as a Slime"),
+        ("death note", ["notebook", "write names", "writes names", "shinigami", "ryuk", "kira", "lawliet", "light yagami"], "Death Note"),
+        ("attack on titan", ["titans", "giant humanoid", "walls", "scout regiment", "eren", "wall maria", "odm gear", "rumbling"], "Attack on Titan"),
+        ("demon slayer", ["bamboo muzzle", "wooden box", "demon sister", "nezuko", "tanjiro", "breathing technique", "demon slayer corps", "hashira", "hinokami"], "Demon Slayer: Kimetsu no Yaiba"),
+        ("jujutsu kaisen", ["eats a finger", "cursed finger", "cursed spirit", "sukuna", "gojo", "domain expansion", "yuji itadori", "hollow purple"], "Jujutsu Kaisen"),
+        ("one punch man", ["one punch", "bald hero", "defeats everyone", "saitama", "genos", "hero association"], "One Punch Man"),
+        ("sword art online", ["virtual reality", "trapped in a game", "trapped in a virtual", "mmorpg", "die in game", "dying in the game", "real life", "kirito", "nervegear", "aincrad"], "Sword Art Online"),
+        ("fullmetal alchemist", ["human transmutation", "two brothers", "arm and leg", "suit of armor", "alchemist", "philosopher stone", "elric", "automail"], "Fullmetal Alchemist: Brotherhood"),
         ("steins gate", ["microwave", "time travel", "banana", "divergence meter", "okabe", "kurisu", "mad scientist", "el psy kongroo"], "Steins;Gate"),
-        ("monster", ["doctor", "surgeon", "saves a young boy", "johan liebert", "charismatic psychopath", "tenma"], "Monster"),
+        ("monster", ["brain surgeon", "saves a young boy", "johan liebert", "charismatic psychopath", "tenma"], "Monster"),
         ("tokyo ghoul", ["half ghoul", "coffee", "eats humans", "kaneki", "organ transplant", "kagune", "anteiku"], "Tokyo Ghoul"),
         ("parasyte", ["alien parasite", "right hand", "migi", "shinichi"], "Parasyte -the maxim-"),
-        ("dr stone", ["turned to stone", "petrified", "science", "senku", "rebuild civilization", "stone world"], "Dr. STONE"),
-        ("vinland saga", ["vikings", "thorfinn", "revenge", "askeladd", "duels", "vinland"], "Vinland Saga"),
+        ("dr stone", ["turned to stone", "petrified", "senku", "rebuild civilization", "stone world", "revival fluid"], "Dr. STONE"),
+        ("vinland saga", ["vikings", "thorfinn", "askeladd", "no enemies", "vinland"], "Vinland Saga"),
         ("hunter x hunter", ["hunter exam", "killua", "gon", "nen", "kurapika", "phantom troupe", "chimera ant"], "Hunter x Hunter"),
-        ("code geass", ["geass", "absolute obedience", "lelouch", "zero", "britannia", "knightmare"], "Code Geass"),
-        ("chainsaw man", ["chainsaw", "devil", "denji", "pochita", "makima", "public safety"], "Chainsaw Man"),
-        ("solo leveling", ["shadow monarch", "weakest hunter", "system", "sung jinwoo", "double dungeon", "arise"], "Solo Leveling"),
-        ("re zero", ["return by death", "subaru", "emilia", "rem", "time loop", "dies and resets"], "Re:ZERO -Starting Life in Another World-"),
-        ("frieren", ["elf mage", "defeated the demon king", "defeating the demon king", "demon king", "after the hero dies", "frieren", "fern", "himmel"], "Frieren: Beyond Journey's End"),
-        ("mushoku tensei", ["jobless", "rudeus", "reincarnated as a baby", "magic prodigy", "eris", "roxy"], "Mushoku Tensei: Jobless Reincarnation"),
-        ("spy x family", ["fake family", "telepath", "anya", "assassin mother", "spy father", "loid", "yor"], "SPY x FAMILY"),
+        ("code geass", ["geass", "absolute obedience", "lelouch", "britannia", "knightmare"], "Code Geass"),
+        ("chainsaw man", ["chainsaw", "chainsaw dog", "denji", "pochita", "makima", "public safety"], "Chainsaw Man"),
+        ("solo leveling", ["shadow monarch", "weakest hunter", "sung jinwoo", "double dungeon", "arise", "shadow army"], "Solo Leveling"),
+        ("re zero", ["return by death", "subaru", "emilia", "rem", "dies and resets", "time loop"], "Re:ZERO -Starting Life in Another World-"),
+        ("frieren", ["elf mage", "defeated the demon king", "defeating the demon king", "after the hero dies", "frieren", "fern", "himmel"], "Frieren: Beyond Journey's End"),
+        ("mushoku tensei", ["jobless", "rudeus", "reincarnated as a baby", "magic prodigy", "greyrat", "roxy"], "Mushoku Tensei: Jobless Reincarnation"),
+        ("spy x family", ["fake family", "telepath", "anya", "assassin mother", "spy father", "loid", "yor", "forger"], "SPY x FAMILY"),
         ("my hero academia", ["quirkless", "all might", "deku", "midoriya", "ua high", "one for all"], "My Hero Academia"),
-        ("bleach", ["soul reaper", "shinigami", "ichigo", "hollow", "zanpakuto", "soul society", "bankai"], "Bleach"),
-        ("naruto", ["nine tailed fox", "hokage", "ninja", "naruto", "sasuke", "hidden leaf", "rasengan"], "Naruto"),
+        ("bleach", ["soul reaper", "ichigo", "hollow", "zanpakuto", "soul society", "bankai"], "Bleach"),
+        ("naruto", ["nine tailed fox", "hokage", "naruto", "sasuke", "hidden leaf", "rasengan", "sharingan"], "Naruto"),
         ("one piece", ["rubber body", "devil fruit", "pirate king", "luffy", "straw hat", "grand line", "zoro"], "One Piece"),
         ("dragon ball", ["saiyan", "seven dragon balls", "goku", "vegeta", "kamehameha", "super saiyan"], "Dragon Ball Z"),
-        ("blue lock", ["egoist", "soccer prison", "striker", "isagi", "blue lock"], "BLUE LOCK"),
+        ("blue lock", ["egoist", "soccer prison", "300 strikers", "isagi", "blue lock"], "BLUE LOCK"),
         ("haikyuu", ["short volleyball", "hinata", "karasuno", "kageyama", "volleyball"], "Haikyu!!"),
         ("dandadan", ["ghosts and aliens", "turbo granny", "okarun", "momo ayase", "golden ball"], "DAN DA DAN"),
         ("kaiju no 8", ["cleanup crew", "kafka hibino", "turns into a kaiju", "defense force"], "Kaiju No. 8"),
-        ("overlord", ["skeleton", "ainz ooal gown", "nazarick", "trapped in game", "undead overlord"], "Overlord"),
-        ("mob psycho", ["esper", "psychic", "reigen", "100 percent", "shigeo", "mob"], "Mob Psycho 100"),
+        ("overlord", ["skeleton", "ainz ooal gown", "nazarick", "undead overlord"], "Overlord"),
+        ("mob psycho", ["esper", "psychic", "reigen", "100 percent", "shigeo", "mob", "bowl cut", "con artist"], "Mob Psycho 100"),
         ("cyberpunk edgerunners", ["night city", "sandevistan", "david martinez", "lucy", "cyberpsychosis"], "Cyberpunk: Edgerunners"),
-        ("your name", ["body swap", "comet", "mitsuha", "taki", "red string"], "Your Name."),
+        ("your name", ["body swap", "swap bodies", "comet", "mitsuha", "taki", "red braided"], "Your Name."),
         ("oshi no ko", ["reincarnated as idol", "ai hoshino", "ruby", "aqua", "star eyes"], "Oshi No Ko"),
         ("classroom of the elite", ["ayanokoji", "white room", "class d", "meritocracy", "points system"], "Classroom of the Elite"),
         ("black clover", ["no magic", "anti magic", "asta", "yuno", "wizard king", "five leaf grimoire"], "Black Clover"),
@@ -2914,64 +4592,117 @@ def _find_by_plot_description(msg_low: str, items: list) -> tuple:
         ("erased", ["revival", "goes back in time", "elementary school", "kayo", "satoru"], "ERASED"),
         ("shield hero", ["rising of the shield", "naofumi", "falsely accused", "raphtalia", "four cardinal heroes"], "The Rising of the Shield Hero"),
         ("eminence in shadow", ["atomic", "shadow garden", "cid kagenou", "chunnibyou", "i am atomic"], "The Eminence in Shadow"),
+        ("elfen lied", ["diclonius", "vectors", "pink hair", "small horns", "research lab", "invisible", "lucy", "kouta"], "Elfen Lied"),
+        ("your lie in april", ["piano prodigy", "blonde violinist", "kousei", "kaori"], "Your Lie in April"),
+        ("silent voice", ["deaf girl", "sign language", "shouko", "shoya", "hearing aid"], "A Silent Voice"),
+        ("promised neverland", ["orphanage", "grace field", "emma", "norman", "numbers", "tattooed", "livestock"], "The Promised Neverland"),
+        ("assassination classroom", ["yellow octopus", "korosensei", "class 3-e", "mach 20"], "Assassination Classroom"),
+        ("made in abyss", ["curse of the abyss", "white whistle", "riko", "reg", "nanachi"], "Made in Abyss"),
+        ("to your eternity", ["immortal orb", "fushi", "nameless boy", "turns into a wolf"], "To Your Eternity"),
+        ("mashle", ["muscles instead of magic", "creampuffs", "mash burnedead", "easton"], "MASHLE: MAGIC AND MUSCLES"),
+        ("dororo", ["prosthetic limbs", "hyakkimaru", "dororo", "demons stole his body"], "Dororo"),
+        ("violet evergarden", ["auto memory doll", "violet evergarden", "major gilbert", "metal arms"], "Violet Evergarden"),
+        ("apothecary diaries", ["poison taster", "maomao", "jinshi", "imperial palace"], "The Apothecary Diaries"),
+        ("delicious in dungeon", ["eat dungeon monsters", "laios", "marcille", "senshi", "red dragon ate"], "Delicious in Dungeon"),
     ]
 
-    identify_phrase = any(k in msg_low for k in [
-        "what is that anime", "what's that anime", "whats that anime", "which anime", "forgot the name",
-        "anime where", "show where", "the one where", "name of the anime", "what anime", "anime about a",
-        "what is the anime", "what's the anime", "cant remember", "can't remember", "story where",
-        "background story", "plot is", "about a guy who", "about a boy who", "about a girl who",
-    ])
-    need = 1 if identify_phrase else 2
-    for key_tag, triggers, target_title in plot_signatures:
-        matches = sum(1 for t in triggers if re.search(rf"\b{re.escape(t)}\b", msg_low))
-        if matches >= need:
+    sig_matched_item = None
+    best_sig_hits = 0
+    is_scene_q = _vg_is_scene_or_plot_query(msg_low)
+    for _, triggers, target_title in plot_signatures:
+        matches = sum(1 for t in triggers if t in msg_low)
+        if matches >= (1 if is_scene_q else 2) and matches > best_sig_hits:
             specific, _ = _find_exact_or_fuzzy_title(target_title, items)
             if specific:
-                return specific, target_title
+                sig_matched_item = specific
+                best_sig_hits = matches
 
-    plot_stopwords = _VEGETA_STOPWORDS | {
-        "anime", "show", "series", "story", "background", "character", "main", "guy", "boy", "girl",
-        "man", "woman", "world", "power", "powers", "people", "gets", "become", "becomes", "wants",
-        "finds", "lives", "where", "about", "forgot", "name", "remember", "called", "which", "there",
-    }
-    words = [w for w in re.findall(r"[a-z0-9']{4,}", msg_low) if w not in plot_stopwords]
-    if len(words) >= 3 and (identify_phrase or len(words) >= 5):
-        best_item = None
-        best_score = 0.0
-        for it in items:
-            syn_h = it.get("synopsis_lower") or ""
-            tag_h = it.get("tags_lower") or ""
-            chr_h = it.get("characters_lower") or ""
-            gen_h = it.get("genres_lower") or ""
-            score = 0.0
-            hits = 0
-            for w in words:
-                w_hit = False
-                if w in chr_h:
-                    score += 3.5
-                    w_hit = True
-                if w in tag_h:
-                    score += 2.5
-                    w_hit = True
-                if w in syn_h:
-                    score += 2.0
-                    w_hit = True
-                if w in gen_h:
-                    score += 1.0
-                    w_hit = True
-                if w_hit:
-                    hits += 1
-            if hits >= (2 if len(words) <= 4 else 3):
-                # Tie-break gently with popularity so main series beats obscure OVAs
-                pop_bonus = min(1.5, ((it.get("popularity") or 0) / 500000.0))
-                total_score = score + pop_bonus
-                if total_score > best_score:
-                    best_score = total_score
-                    best_item = it
-        if best_item and best_score >= 4.5:
-            return best_item, best_item["title_english"] or best_item["title"]
+    q_stems = list(dict.fromkeys(_vg_stem_tokens(" ".join(expanded_parts))))
+    raw_words = [w for w in re.findall(r"[a-z0-9']{3,}", msg_low) if w not in _VG_PLOT_STOPWORDS]
+    bigrams = [f"{raw_words[i]} {raw_words[i+1]}" for i in range(len(raw_words) - 1)]
 
+    idf_map = (kb or {}).get("idf") or {}
+    default_idf = 3.2
+
+    scored_by_franchise = {}
+    for it in items:
+        if _vg_is_adult(it) and "hentai" not in msg_low:
+            continue
+        syn_h = it.get("synopsis_lower") or ""
+        tag_h = it.get("tags_lower") or ""
+        chr_h = it.get("characters_lower") or ""
+        ep_h = it.get("ep_titles_lower") or ""
+        tit_h = f"{(it.get('title_english') or '').lower()} {(it.get('title') or '').lower()} {(it.get('synonyms') or '').lower()}"
+        stems_set = it.get("stemmed_plot_tokens")
+
+        score = 0.0
+        matched_clues = []
+
+        if sig_matched_item and it["anime_id"] == sig_matched_item["anime_id"]:
+            score += 90.0
+            matched_clues.append("plot signature")
+
+        for st in q_stems:
+            if stems_set is not None and st not in stems_set:
+                continue
+            w_idf = idf_map.get(st, default_idf)
+            boost = 1.6 if st in concept_boost_terms else 1.0
+            hit_any = False
+            if st in chr_h:
+                score += w_idf * 2.8 * boost
+                hit_any = True
+            if st in tag_h:
+                score += w_idf * 2.2 * boost
+                hit_any = True
+            if st in ep_h:
+                score += w_idf * 2.4 * boost
+                hit_any = True
+            if st in syn_h:
+                score += w_idf * 1.8 * boost
+                hit_any = True
+            if st in tit_h:
+                score += w_idf * 2.0 * boost
+                hit_any = True
+            if hit_any and len(matched_clues) < 6 and st not in matched_clues:
+                matched_clues.append(st)
+
+        for bg in bigrams:
+            if bg in syn_h or bg in ep_h or bg in tag_h:
+                score += 6.5
+
+        if len(matched_clues) >= (1 if sig_matched_item and it["anime_id"] == sig_matched_item["anime_id"] else 2):
+            pop_bonus = min(4.5, ((it.get("popularity") or 0) / 220000.0))
+            tv_bonus = 1.2 if (it.get("type") or "").upper() == "TV" else 0.0
+            t_low_cmp = (it.get("title_english") or it.get("title") or "").lower()
+            seq_pen = -35.0 if re.search(r"\b(season\s*[2-9]|part\s*[2-9]|cour\s*[2-9]|2nd season|3rd season|hashira training|entertainment district|swordsmith village|arise from the shadow|chronicle|recap)\b", t_low_cmp) and not re.search(r"\b(season\s*[2-9]|part\s*[2-9]|2nd|3rd|arc|hashira|entertainment|swordsmith)\b", msg_low) else 0.0
+            total_sc = score + pop_bonus + tv_bonus + seq_pen
+            fkey = it.get("franchise") or _vg_base(it) or str(it["anime_id"])
+            prev = scored_by_franchise.get(fkey)
+            if not prev or total_sc > prev[0]:
+                # Check if a specific episode title matched
+                matched_ep = 1
+                if it.get("ep_titles") and raw_words:
+                    best_ep_hits = 0
+                    for ep_num, ep_t in it["ep_titles"]:
+                        ep_low = ep_t.lower()
+                        eh = sum(1 for rw in raw_words if len(rw) >= 4 and rw in ep_low)
+                        if eh > best_ep_hits:
+                            best_ep_hits = eh
+                            matched_ep = ep_num
+                scored_by_franchise[fkey] = (total_sc, it, matched_ep, matched_clues)
+
+    ranked = sorted(scored_by_franchise.values(), key=lambda x: x[0], reverse=True)
+    if sig_matched_item and not ranked:
+        return [(50.0, sig_matched_item, 1, ["plot match"])]
+    return [r for r in ranked[:limit] if r[0] >= 5.5]
+
+
+def _find_by_plot_description(msg_low: str, items: list, kb: dict = None) -> tuple:
+    """Identify an anime from a story background / scene / plot description across both servers."""
+    cands = _vg_identify_scene_candidates(msg_low, items, kb=kb, limit=1)
+    if cands:
+        _, best_item, _, _ = cands[0]
+        return best_item, best_item.get("title_english") or best_item.get("title")
     return None, None
 
 
@@ -2981,12 +4712,12 @@ import random as _vg_random
 import datetime as _vg_dt
 
 _VG_CMD_VERBS = (
-    "play", "start", "watch", "stream", "resume", "continue", "add", "save", "bookmark", "remove",
+    "play", "start", "watch", "stream", "resume", "continue", "add", "ad", "save", "bookmark", "remove",
     "delete", "drop", "open", "show", "go", "take", "navigate", "search", "look up", "switch", "change",
     "next", "skip", "previous", "prev", "put", "launch", "browse", "explore", "surprise", "pull up",
-    "bring up", "set", "turn", "dub", "sub",
+    "bring up", "set", "turn", "dub", "sub", "boost", "increase", "pause", "fullscreen", "mute", "unmute",
 )
-_VG_LIST_WORDS = r"(?:my\s+)?(?:list|watchlist|watch\s+list|library|collection|favorites|favourites|saved)"
+_VG_LIST_WORDS = r"(?:my\s+|your\s+|the\s+|our\s+|ad\s+)?(?:list|watchlist|watch\s*list|library|libary|collection|favorites|favourites|saved)"
 
 
 def _vg_title(it):
@@ -3132,9 +4863,12 @@ def _vg_parse_filters(msg_low):
         f["status"] = "airing"
     elif re.search(r"\b(?:finished|completed|complete series)\b", msg_low):
         f["status"] = "finished"
-    m = re.search(r"\btop\s+(\d{1,2})\b", msg_low) or re.search(r"\b(\d{1,2})\s+(?:anime|shows|series|movies|titles|recommendations|picks)\b", msg_low)
+    m = (
+        re.search(r"\btop\s+(\d{1,2})\b", msg_low)
+        or re.search(r"\b(\d{1,2})\s+(?:[a-z0-9-]+\s+){0,3}?(?:anime|shows|series|movies|titles|recommendations|picks)\b", msg_low)
+    )
     if m:
-        f["limit"] = max(1, min(int(m.group(1)), 10))
+        f["limit"] = max(1, min(int(m.group(1)), 30))
     if re.search(r"\b(?:best|top|highest rated|highest-rated|greatest|masterpiece|masterpieces|goated)\b", msg_low):
         f["sort"] = "score"
     elif re.search(r"\b(?:new|newest|latest|recent)\b", msg_low):
@@ -3154,7 +4888,7 @@ def _vg_search(items, genres=None, query=None, year_min=None, year_max=None, min
     exclude_ids = set(exclude_ids or [])
     want_adult = "hentai" in genres
     try:
-        limit = max(1, min(int(limit or 8), 15))
+        limit = max(1, min(int(limit or 8), 30))
     except Exception:
         limit = 8
     res = []
@@ -3308,7 +5042,13 @@ def _vg_resolve_target(phrase, kb, ctx, history):
             except Exception:
                 return None
         return None
+    if _vg_is_scene_or_plot_query(p):
+        it_scene, _ = _find_by_plot_description(p, kb["items"], kb=kb)
+        if it_scene:
+            return it_scene
     it, _ = _find_exact_or_fuzzy_title(p, kb["items"])
+    if not it and len(p.split()) >= 3:
+        it, _ = _find_by_plot_description(p, kb["items"], kb=kb)
     return it
 
 
@@ -3393,6 +5133,26 @@ def _vg_parse_clause(clause, kb, ctx, history):
         lang = "dub" if m.group(1) in ("dub", "dubbed", "english") else "sub"
         return {"type": "player", "command": lang}
 
+    # 2.5. Player: sound boost / pause / resume / fullscreen
+    m_boost = re.match(r"^(?:boost|increase|set|turn)\s+(?:the\s+)?(?:sound|volume|audio)(?:\s+boost(?:er)?)?(?:\s+to)?\s*(200|150|100)?%?$", c) \
+        or re.match(r"^(?:turn\s+on|enable)\s+(?:sound|volume|audio)\s+boost(?:er)?$", c)
+    if m_boost:
+        lvl = m_boost.group(1) if m_boost.lastindex and m_boost.group(1) else "200"
+        return {"type": "player", "command": f"boost_{lvl}"}
+    if c in ("pause", "pause video", "pause player", "pause it"):
+        return {"type": "player", "command": "pause"}
+    if c in ("fullscreen", "full screen", "go fullscreen"):
+        return {"type": "player", "command": "fullscreen"}
+
+    # 2.8. Watch Trailer command
+    m_tr = re.match(r"^(?:watch|play|show|open|launch)\s+(?:the\s+)?(?:official\s+)?trailer\s+(?:for|of)\s+(.+)$", c) \
+        or re.match(r"^(?:official\s+)?trailer\s+(?:for|of)\s+(.+)$", c) \
+        or re.match(r"^(?:watch|play|show)\s+(.+?)\s+trailer$", c)
+    if m_tr:
+        it = _vg_resolve_target(m_tr.group(1), kb, ctx, history)
+        if it:
+            return {"type": "trailer", "anime_id": it["anime_id"], "title": _vg_title(it)}
+
     # 3. My List: remove / add
     m = re.match(rf"^(?:remove|delete|drop|take)\s+(.*?)\s*(?:from|off|out of)\s+{_VG_LIST_WORDS}$", c) \
         or re.match(r"^(?:remove|delete|unsave)\s+(.+)$", c)
@@ -3401,12 +5161,15 @@ def _vg_parse_clause(clause, kb, ctx, history):
         if not it:
             return {"error": "not_found", "query": m.group(1)}
         return {"type": "remove_from_list", "anime_id": it["anime_id"], "title": _vg_title(it)}
-    m = re.match(rf"^(?:add|save|bookmark|put)\s+(.*?)\s*(?:to|in|into|on)\s+{_VG_LIST_WORDS}$", c) \
-        or re.match(r"^(?:add|save|bookmark)\s+(.+)$", c)
+    m = re.match(rf"^(?:add|ad|save|bookmark|put)\s+(.*?)\s*(?:to|in|into|on)\s+{_VG_LIST_WORDS}$", c) \
+        or re.match(r"^(?:add|ad|save|bookmark)\s+(.+)$", c)
     if m:
-        it = _vg_resolve_target(m.group(1), kb, ctx, history)
+        raw_target = m.group(1).strip()
+        if re.search(r"\b\d+\b", raw_target) or re.search(r"\b(?:anime|shows|movies|series|titles)\b", raw_target):
+            return None
+        it = _vg_resolve_target(raw_target, kb, ctx, history)
         if not it:
-            return {"error": "not_found", "query": m.group(1)}
+            return {"error": "not_found", "query": raw_target}
         return {"type": "add_to_list", "anime_id": it["anime_id"], "title": _vg_title(it)}
 
     # 4. Surprise me / random pick
@@ -3492,8 +5255,113 @@ def _vg_parse_clause(clause, kb, ctx, history):
             "title": _vg_title(it), "audio": audio}
 
 
+_VG_BATCH_LIST_RE = re.compile(
+    r"\b(?:add|ad|put|save|bookmark)\b.{0,80}\b(?:my\s+|ad\s+)?(?:list|watchlist|watch\s*list|library|libary|collection|favorites|favourites|saved)\b|"
+    r"\b(?:into|in|to|on)\s+(?:my\s+|ad\s+)?(?:list|watchlist|watch\s*list|library|libary|collection)\b",
+    re.I,
+)
+
+_VG_URL_OR_RESEARCH_RE = re.compile(
+    r"https?://|www\.|youtu\.be/|youtube\.com/|instagram\.com/|"
+    r"\bsearch\b.{0,24}\b(?:web|online|google|internet|youtube|insta(?:gram)?|news|articles?|wiki(?:pedia)?|headline)\b|"
+    r"\b(?:latest news|anime news|live (?:anime )?news|release date|announced|season \d+ release|what'?s new|upcoming season|browse|read (?:this )?(?:link|url|video|reel|post|page|article|site))\b|"
+    r"\b(?:find|pick|get|give|recommend|suggest|put|add|ad|save|bookmark)\s+\d+\s+.*?\b(?:list|library|libary|watchlist)\b",
+    re.I,
+)
+
+
+def _vg_is_batch_list_request(user_msg: str) -> bool:
+    """Return True when the user asks to find/curate/add anime (plural or filtered) into My List / Library."""
+    if not user_msg:
+        return False
+    low = user_msg.lower()
+    if not _VG_BATCH_LIST_RE.search(low):
+        return False
+    filters = _vg_parse_filters(low)
+    return bool(
+        re.search(r"\b\d+\b", low)
+        or filters.get("genres")
+        or filters.get("type")
+        or filters.get("year_min")
+        or filters.get("min_score")
+        or filters.get("status")
+        or re.search(r"\b(?:some|top|best|more|random|recommend|find|suggest|pick)\b", low)
+    )
+
+
+def _vg_deterministic_batch_add(user_msg: str, kb: dict, ctx: dict) -> Optional[dict]:
+    """Deterministically curate matching catalog titles (excluding saved IDs) and build a validated add_many_to_list payload."""
+    low = (user_msg or "").lower()
+    filters = _vg_parse_filters(low)
+    wanted_n = int(filters.get("limit") or 10)
+    wanted_n = max(1, min(wanted_n, 30))
+
+    saved_ids = set()
+    for row in ((ctx or {}).get("my_list") or []):
+        try:
+            saved_ids.add(int(row.get("anime_id")))
+        except Exception:
+            pass
+
+    picks = _vg_search(
+        kb["items"],
+        genres=filters.get("genres"),
+        year_min=filters.get("year_min"),
+        year_max=filters.get("year_max"),
+        min_score=filters.get("min_score"),
+        type=filters.get("type"),
+        max_eps=filters.get("max_eps"),
+        min_eps=filters.get("min_eps"),
+        status=filters.get("status"),
+        sort=filters.get("sort", "popularity"),
+        limit=wanted_n,
+        exclude_ids=saved_ids,
+    )
+    if len(picks) < wanted_n and saved_ids:
+        picks = _vg_search(
+            kb["items"],
+            genres=filters.get("genres"),
+            year_min=filters.get("year_min"),
+            year_max=filters.get("year_max"),
+            min_score=filters.get("min_score"),
+            type=filters.get("type"),
+            max_eps=filters.get("max_eps"),
+            min_eps=filters.get("min_eps"),
+            status=filters.get("status"),
+            sort=filters.get("sort", "popularity"),
+            limit=wanted_n,
+        )
+    if not picks:
+        return None
+
+    genre_txt = (" " + ", ".join(g.title() for g in (filters.get("genres") or []))) if filters.get("genres") else ""
+    raw_action = {"type": "add_many_to_list", "items": [{"anime_id": it["anime_id"]} for it in picks]}
+    valid_actions = _vg_validate_actions([raw_action], kb)
+    if not valid_actions:
+        return None
+    lines = [
+        f"Hmph. Done, warrior. Added **{len(picks)}{genre_txt}** anime directly to your library:",
+        "",
+    ]
+    for it in picks:
+        sc = it.get("score") or "8.0"
+        lines.append(f"- **{_vg_title(it)}** (★ {sc}/10) — [Watch on KuroAnime](#anime/{it['anime_id']})")
+    return {
+        "ok": True,
+        "reply": "\n".join(lines),
+        "action": valid_actions[0],
+        "actions": valid_actions,
+        "used_gemini": False,
+        "used_cline": False,
+        "provider": "local_batch",
+        "model": None,
+    }
+
+
 def _vegeta_plan_actions(user_msg, kb, ctx, history):
     if not user_msg:
+        return None
+    if _VG_URL_OR_RESEARCH_RE.search(user_msg) or _vg_is_batch_list_request(user_msg):
         return None
     actions, failed = [], []
     for clause in _vg_split_clauses(user_msg.strip()):
@@ -3525,14 +5393,25 @@ def _vg_describe_action(a):
         ep_val = a.get("episode", 1)
         return f"{verb} **{t}**, Episode {ep_val}{extra}{lang} [Watch on KuroAnime](#anime/{a.get('anime_id')}?ep={ep_val})"
     if typ == "open":
-        return f"Opening the **{t}** page"
+        return f"Opening the **{t}** page [Watch on KuroAnime](#anime/{a.get('anime_id')})"
+    if typ == "trailer":
+        return f"Launching the official trailer for **{t}** [Watch on KuroAnime](#anime/{a.get('anime_id')})"
     if typ == "add_to_list":
         return f"Adding **{t}** to your list"
     if typ == "remove_from_list":
         return f"Removing **{t}** from your list"
     if typ == "player":
-        return {"next": "Skipping to the next episode", "previous": "Going back one episode",
-                "dub": "Switching audio to English Dub", "sub": "Switching audio to Japanese with subs"}.get(a.get("command"), "Adjusting the player")
+        return {
+            "next": "Skipping to the next episode",
+            "previous": "Going back one episode",
+            "dub": "Switching audio to English Dub",
+            "sub": "Switching audio to Japanese with subs",
+            "boost_200": "Boosting player audio to 200%",
+            "boost_150": "Setting player audio boost to 150%",
+            "boost_100": "Resetting player audio to 100%",
+            "pause": "Pausing playback",
+            "fullscreen": "Toggling fullscreen mode",
+        }.get(a.get("command"), "Adjusting the player")
     if typ == "navigate":
         v = a.get("view")
         if v == "search":
@@ -3570,7 +5449,37 @@ def _vg_validate_actions(actions, kb):
     for a in actions or []:
         if not isinstance(a, dict) or not a.get("type"):
             continue
-        if a["type"] in ("play", "open", "add_to_list", "remove_from_list"):
+        if a["type"] == "add_many_to_list":
+            clean_items = []
+            seen_aids = set()
+            for entry in (a.get("items") or []):
+                try:
+                    aid = int(entry.get("anime_id") if isinstance(entry, dict) else entry)
+                except Exception:
+                    continue
+                if aid in seen_aids:
+                    continue
+                it = by_id.get(aid)
+                if not it:
+                    continue
+                seen_aids.add(aid)
+                clean_items.append({
+                    "anime_id": aid,
+                    "title": _vg_title(it),
+                    "poster": it.get("poster_large") or it.get("poster_url") or "",
+                    "anime_type": it.get("type") or "TV",
+                    "anilist_score": it.get("score"),
+                })
+                if len(clean_items) >= 30:
+                    break
+            if clean_items:
+                out.append({
+                    "type": "add_many_to_list",
+                    "items": clean_items,
+                    "count": len(clean_items),
+                })
+            continue
+        if a["type"] in ("play", "open", "trailer", "add_to_list", "remove_from_list"):
             try:
                 aid = int(a.get("anime_id"))
             except Exception:
@@ -3581,6 +5490,10 @@ def _vg_validate_actions(actions, kb):
             a["anime_id"] = aid
             if it:
                 a["title"] = a.get("title") or _vg_title(it)
+                if a["type"] == "add_to_list":
+                    a["poster"] = a.get("poster") or it.get("poster_large") or it.get("poster_url") or ""
+                    a["anime_type"] = a.get("anime_type") or it.get("type") or "TV"
+                    a["anilist_score"] = it.get("score")
             if a["type"] == "play":
                 try:
                     a["episode"] = max(1, int(a.get("episode") or 1))
@@ -3591,7 +5504,8 @@ def _vg_validate_actions(actions, kb):
                 except Exception:
                     a["time"] = 0
         out.append(a)
-    return out[:6]
+    max_cap = 30 if all(x.get("type") in ("add_to_list", "add_many_to_list", "remove_from_list") for x in out) else 6
+    return out[:max_cap]
 
 
 # ── Smart non-command answers (local brain, no API key needed) ──
@@ -3660,6 +5574,46 @@ def _vg_smart_answer(user_msg, kb, ctx, history):
                     f"Hmph. If **{_vg_title(seed)}** got your blood pumping, these share its DNA:", sims,
                     "Say \"play the first one\" or \"add the second one to my list\" and I'll handle it."), []
 
+    if _vg_is_scene_or_plot_query(low):
+        cands = _vg_identify_scene_candidates(low, items, kb=kb, limit=3)
+        if cands:
+            _, p_item, p_ep, _ = cands[0]
+            p_ep = p_ep or 1
+            p_title = _vg_title(p_item)
+            p_aid = p_item["anime_id"]
+            p_syn = re.sub(r"<[^>]+>", "", (p_item.get("synopsis") or "A legendary battle chronicled in the archives.")).strip()
+            if len(p_syn) > 280:
+                p_syn = p_syn[:277].rsplit(" ", 1)[0] + "..."
+            p_genres = p_item.get("genres") or "Action, Fantasy"
+            p_score = p_item.get("score") or "8.6+"
+            reply = (
+                f"Hmph! You thought a vague memory of a scene could stump the Prince of all Saiyans? My Royal Scouter locked onto that signature in a microsecond!\n\n"
+                f"🔥 **Primary Scouter Lock: [{p_title}](#anime/{p_aid}?ep={p_ep})**\n"
+                f"- **Power Rating:** ⭐ `{p_score}` | **Format:** `{p_item.get('type') or 'TV'}` (`{p_item.get('episode_count') or '?'} eps`)\n"
+                f"- **Genres:** {p_genres}\n"
+                f"- **Archive Synopsis:** {p_syn}\n"
+                f"- **Direct Command:** **[Watch {p_title} (Ep {p_ep}) Now](#anime/{p_aid}?ep={p_ep})**"
+            )
+            if len(cands) > 1:
+                runners = []
+                for _, r_it, r_ep, _ in cands[1:3]:
+                    r_ep = r_ep or 1
+                    r_sc = r_it.get("score") or "8.0+"
+                    r_tit = _vg_title(r_it)
+                    runners.append(f"- **[{r_tit}](#anime/{r_it['anime_id']}?ep={r_ep})** (⭐ `{r_sc}`, {r_it.get('genres') or 'Anime'})")
+                reply += "\n\n⚡ **Secondary Scouter Matches (if you meant another timeline):**\n" + "\n".join(runners)
+            wants_play = bool(re.search(r"\b(play|watch|start|stream|open|launch|put on)\b", low)) and not bool(re.search(r"\b(what is|which anime|what anime|tell me|name of|identify|find the anime)\b", low))
+            acts = []
+            if wants_play:
+                acts.append({
+                    "type": "play",
+                    "anime_id": p_aid,
+                    "title": p_title,
+                    "episode": p_ep,
+                    "audio": "dub" if "dub" in low else "sub"
+                })
+            return reply, acts
+
     filters = _vg_parse_filters(low)
     is_request = re.search(r"\b(recommend|suggest|give me|show me|list|top|best|any|some|find|what are|which|good|need|want|looking for)\b", low)
 
@@ -3703,11 +5657,788 @@ def _vg_smart_answer(user_msg, kb, ctx, history):
     return None
 
 
+# ─── Vegeta Lite Agentic Web, YouTube & Instagram Browser Engine ──────────────
+_VG_WEB_CACHE: dict[str, tuple[float, dict]] = {}
+_VG_WEB_CACHE_TTL_SEC = 600.0
+_VG_WEB_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
+)
+
+
+def _vg_validate_public_url(raw_url: str) -> tuple[bool, str, str]:
+    """Validate HTTP(S) URL and block loopback, private LAN, link-local, and metadata IPs (SSRF guard)."""
+    candidate = str(raw_url or "").strip()
+    if not candidate:
+        return False, "", "Empty URL"
+    if not re.match(r"^https?://", candidate, re.I):
+        if re.match(r"^[a-z0-9][a-z0-9.-]+\.[a-z]{2,}(?:/|$)", candidate, re.I):
+            candidate = "https://" + candidate
+        else:
+            return False, candidate, "Only http:// and https:// URLs are allowed"
+    try:
+        parsed = urllib.parse.urlparse(candidate)
+    except Exception:
+        return False, candidate, "Malformed URL"
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return False, candidate, "Invalid HTTP(S) URL"
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host or host in ("localhost", "localhost.localdomain") or host.endswith((".local", ".internal", ".localhost")):
+        return False, candidate, "Local/internal hostnames are blocked"
+    try:
+        if _is_ip_literal(host):
+            if not _ipaddress.ip_address(host).is_global:
+                return False, candidate, "Private or non-global IP addresses are blocked"
+        else:
+            infos = _socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=_socket.SOCK_STREAM)
+            if not infos:
+                return False, candidate, "Could not resolve hostname"
+            for info in infos:
+                ip_str = info[4][0].split("%")[0]
+                if not _ipaddress.ip_address(ip_str).is_global:
+                    return False, candidate, f"Resolved non-global IP ({ip_str}) blocked"
+    except Exception as err:
+        return False, candidate, f"DNS validation error: {err}"
+    return True, candidate, ""
+
+
+def _vg_safe_http_get(
+    url: str,
+    headers: Optional[dict] = None,
+    timeout: float = 9.0,
+    max_bytes: int = 1_600_000,
+) -> tuple[Optional[str], int, str, str]:
+    """Fetch public HTTP(S) URL safely with per-hop SSRF validation and bounded body read."""
+    cur_url = url
+    req_headers = {"User-Agent": _VG_WEB_UA, "Accept-Language": "en-US,en;q=0.9"}
+    if headers:
+        req_headers.update(headers)
+
+    for _hop in range(4):
+        ok, clean_url, err = _vg_validate_public_url(cur_url)
+        if not ok:
+            return None, 403, cur_url, err
+        try:
+            with _STREAM_SESSION.get(
+                clean_url,
+                headers=req_headers,
+                timeout=timeout,
+                allow_redirects=False,
+                stream=True,
+            ) as resp:
+                status = int(resp.status_code)
+                if status in (301, 302, 303, 307, 308):
+                    loc = resp.headers.get("Location") or ""
+                    if not loc:
+                        return None, status, clean_url, "Empty redirect"
+                    cur_url = urllib.parse.urljoin(clean_url, loc.strip())
+                    continue
+                chunks = []
+                total = 0
+                for chunk in resp.iter_content(chunk_size=16384):
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > max_bytes:
+                        chunks.append(chunk[: max_bytes - (total - len(chunk))])
+                        break
+                    chunks.append(chunk)
+                raw_bytes = b"".join(chunks)
+                enc = resp.encoding or "utf-8"
+                text = raw_bytes.decode(enc, errors="replace")
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                return text, status, clean_url, ctype
+        except Exception as err:
+            return None, 0, clean_url, str(err)
+    return None, 310, cur_url, "Too many redirects"
+
+
+def _vg_sanitize_external_text(text: str, limit: int = 3800) -> str:
+    """Normalize untrusted external text and strip control chars / action-comment injections."""
+    txt = str(text or "")
+    txt = re.sub(r"<!--\s*ACTION:.*?-->", "", txt, flags=re.I | re.S)
+    txt = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]", " ", txt)
+    txt = re.sub(r"[ \t]{2,}", " ", txt)
+    txt = re.sub(r"\n{3,}", "\n\n", txt).strip()
+    if len(txt) > limit:
+        cut = txt[:limit]
+        last_nl = cut.rfind("\n")
+        if last_nl > int(limit * 0.65):
+            cut = cut[:last_nl]
+        txt = cut.rstrip() + " ..."
+    return txt
+
+
+def _vg_cache_web_get(cache_key: str) -> Optional[dict]:
+    now = _time.time()
+    hit = _VG_WEB_CACHE.get(cache_key)
+    if hit and (now - hit[0]) < _VG_WEB_CACHE_TTL_SEC:
+        return hit[1]
+    return None
+
+
+def _vg_cache_web_set(cache_key: str, val: dict) -> dict:
+    if len(_VG_WEB_CACHE) >= 64:
+        oldest_key = min(_VG_WEB_CACHE.items(), key=lambda kv: kv[1][0])[0]
+        _VG_WEB_CACHE.pop(oldest_key, None)
+    _VG_WEB_CACHE[cache_key] = (_time.time(), val)
+    return val
+
+
+def _vg_extract_youtube_id(url_or_id: str) -> str:
+    s = str(url_or_id or "").strip()
+    if re.fullmatch(r"[A-Za-z0-9_-]{11}", s):
+        return s
+    m = re.search(
+        r"(?:youtube\.com/(?:watch\?.*?v=|shorts/|embed/|live/)|youtu\.be/)([A-Za-z0-9_-]{11})",
+        s,
+        re.I,
+    )
+    return m.group(1) if m else ""
+
+
+def _vg_soup_xml(xml_text: str):
+    """Parse XML safely via BeautifulSoup without noisy XMLParsedAsHTMLWarning."""
+    import warnings
+    from bs4 import BeautifulSoup
+    try:
+        from bs4 import XMLParsedAsHTMLWarning
+    except Exception:
+        XMLParsedAsHTMLWarning = None
+    with warnings.catch_warnings():
+        if XMLParsedAsHTMLWarning:
+            warnings.filterwarnings("ignore", category=XMLParsedAsHTMLWarning)
+        return BeautifulSoup(xml_text, "html.parser")
+
+
+def _vg_parse_yt_caption_xml(xml_text: str) -> str:
+    if not xml_text or "<" not in xml_text:
+        return ""
+    try:
+        soup = _vg_soup_xml(xml_text)
+        lines = []
+        for node in soup.find_all(["p", "text"]):
+            txt = _html.unescape(node.get_text(" ", strip=True))
+            txt = re.sub(r"\s+", " ", txt).strip()
+            if not txt:
+                continue
+            t_attr = node.get("t") or node.get("start")
+            prefix = ""
+            if t_attr is not None:
+                try:
+                    sec = float(t_attr) / (1000.0 if node.name == "p" else 1.0)
+                    sec_i = int(max(0, sec))
+                    prefix = f"[{sec_i // 60}:{sec_i % 60:02d}] "
+                except Exception:
+                    pass
+            lines.append(prefix + txt)
+        return _vg_sanitize_external_text("\n".join(lines), limit=2400)
+    except Exception:
+        return ""
+
+
+def _vg_tool_read_youtube(url_or_id: str) -> dict:
+    """Lite YouTube reader via Innertube ANDROID player + oEmbed + XML caption extraction."""
+    vid = _vg_extract_youtube_id(url_or_id)
+    if not vid:
+        return {"ok": False, "error": "Could not extract a valid 11-character YouTube video ID."}
+    cache_key = f"yt:{vid}"
+    cached = _vg_cache_web_get(cache_key)
+    if cached:
+        return cached
+
+    canon_url = f"https://www.youtube.com/watch?v={vid}"
+    title = ""
+    channel = ""
+    duration_sec = 0
+    views = ""
+    description = ""
+    keywords = []
+    caption_lang = ""
+    transcript = ""
+
+    # Tier 1: YouTube Innertube ANDROID player (reliable metadata + live caption track URLs)
+    try:
+        ri = _STREAM_SESSION.post(
+            "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+            json={
+                "context": {"client": {"clientName": "ANDROID", "clientVersion": "20.10.38"}},
+                "videoId": vid,
+            },
+            headers={
+                "Content-Type": "application/json",
+                "User-Agent": "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
+            },
+            timeout=9,
+        )
+        if ri.status_code == 200:
+            di = ri.json()
+            vd = di.get("videoDetails") or {}
+            title = str(vd.get("title") or "").strip()
+            channel = str(vd.get("author") or "").strip()
+            duration_sec = int(vd.get("lengthSeconds") or 0)
+            views = str(vd.get("viewCount") or "").strip()
+            description = str(vd.get("shortDescription") or "").strip()
+            keywords = [str(k) for k in (vd.get("keywords") or [])[:12] if k]
+
+            caps = ((di.get("captions") or {}).get("playerCaptionsTracklistRenderer") or {}).get("captionTracks") or []
+            if caps:
+                # Prefer English manual captions, then English ASR, then first available track
+                def _cap_score(c_obj):
+                    lc = str(c_obj.get("languageCode") or "").lower()
+                    kind = str(c_obj.get("kind") or "").lower()
+                    is_en = 2 if lc == "en" else (1 if lc.startswith("en") else 0)
+                    is_manual = 1 if kind != "asr" else 0
+                    return (is_en, is_manual)
+
+                best_cap = max(caps, key=_cap_score)
+                caption_lang = str(best_cap.get("languageCode") or "")
+                cap_url = str(best_cap.get("baseUrl") or "").strip()
+                if cap_url:
+                    xml_txt, xml_st, _, _ = _vg_safe_http_get(cap_url, timeout=8, max_bytes=600_000)
+                    if xml_st == 200 and xml_txt:
+                        transcript = _vg_parse_yt_caption_xml(xml_txt)
+    except Exception as err:
+        print(f"YouTube Innertube error ({vid}): {err}")
+
+    # Tier 2 fallback: YouTube oEmbed + watch HTML meta if title still empty
+    if not title:
+        try:
+            oe_url = f"https://www.youtube.com/oembed?url={urllib.parse.quote(canon_url, safe='')}&format=json"
+            oe_txt, oe_st, _, _ = _vg_safe_http_get(oe_url, timeout=7, max_bytes=120_000)
+            if oe_st == 200 and oe_txt:
+                oe = json.loads(oe_txt)
+                title = str(oe.get("title") or "").strip()
+                channel = channel or str(oe.get("author_name") or "").strip()
+        except Exception:
+            pass
+
+    if not title:
+        return {"ok": False, "url": canon_url, "error": "Unable to read this YouTube video (unavailable, private, or region-locked)."}
+
+    chapters = re.findall(r"(?m)^(\d{1,2}:\d{2}(?::\d{2})?\s+[^\n]{2,80})$", description)[:15]
+    out = {
+        "ok": True,
+        "source": "youtube",
+        "url": canon_url,
+        "video_id": vid,
+        "title": title,
+        "channel": channel,
+        "duration_sec": duration_sec,
+        "views": views,
+        "keywords": keywords,
+        "chapters": chapters,
+        "description": _vg_sanitize_external_text(description, limit=1400),
+        "caption_language": caption_lang,
+        "transcript": transcript or "(No spoken captions/subtitles available for this video)",
+    }
+    return _vg_cache_web_set(cache_key, out)
+
+
+def _vg_tool_read_instagram(url: str) -> dict:
+    """Lite Instagram public post/reel/profile reader via captioned embed + OpenGraph/Jina fallback."""
+    clean_input = str(url or "").strip()
+    if clean_input.startswith("@"):
+        clean_input = f"https://www.instagram.com/{clean_input.lstrip('@').strip('/')}/"
+    ok, clean_url, err = _vg_validate_public_url(clean_input)
+    if not ok:
+        return {"ok": False, "error": err}
+    if "instagram.com" not in urllib.parse.urlparse(clean_url).netloc.lower():
+        return {"ok": False, "error": "URL must be an instagram.com link."}
+
+    cache_key = f"ig:{clean_url}"
+    cached = _vg_cache_web_get(cache_key)
+    if cached:
+        return cached
+
+    # Resolve /share/... short links if present
+    target_url = clean_url
+    if "/share/" in target_url:
+        _, _, resolved_u, _ = _vg_safe_http_get(target_url, timeout=8, max_bytes=200_000)
+        if resolved_u:
+            target_url = resolved_u
+
+    m_sc = re.search(r"instagram\.com/(?:[\w.]+/)?(reel|reels|p|tv)/([A-Za-z0-9_-]+)", target_url, re.I)
+    author = ""
+    caption = ""
+    hashtags = []
+    mentions = []
+    meta_desc = ""
+    gated = False
+
+    from bs4 import BeautifulSoup
+
+    if m_sc:
+        kind_raw, shortcode = m_sc.group(1).lower(), m_sc.group(2)
+        kind = "reel" if kind_raw.startswith("reel") else ("tv" if kind_raw == "tv" else "p")
+        embed_url = f"https://www.instagram.com/{kind}/{shortcode}/embed/captioned/"
+        html_txt, st, _, _ = _vg_safe_http_get(embed_url, timeout=9, max_bytes=900_000)
+        if st == 200 and html_txt:
+            low = html_txt.lower()
+            soup = BeautifulSoup(html_txt, "html.parser")
+            cap_el = soup.select_one(".Caption")
+            if cap_el:
+                # Strip nested username link from caption text while capturing author
+                user_el = cap_el.select_one(".CaptionUsername") or soup.select_one(".UsernameText")
+                if user_el:
+                    author = user_el.get_text(" ", strip=True)
+                caption = cap_el.get_text(" ", strip=True)
+            if not author:
+                u2 = soup.select_one(".UsernameText")
+                if u2:
+                    author = u2.get_text(" ", strip=True)
+            if not caption:
+                og_desc = soup.find("meta", attrs={"property": "og:description"}) or soup.find("meta", attrs={"name": "description"})
+                if og_desc and og_desc.get("content"):
+                    meta_desc = str(og_desc.get("content")).strip()
+                # Also inspect embedded additionalData / shortcode caption JSON
+                m_cap = re.search(r'"caption"\s*:\s*\{\s*"text"\s*:\s*"((?:[^"\\]|\\.)*)"', html_txt)
+                if not m_cap:
+                    m_cap = re.search(r'"edge_media_to_caption"\s*:\s*\{\s*"edges"\s*:\s*\[\s*\{\s*"node"\s*:\s*\{\s*"text"\s*:\s*"((?:[^"\\]|\\.)*)"', html_txt)
+                if m_cap:
+                    try:
+                        caption = json.loads('"' + m_cap.group(1) + '"')
+                    except Exception:
+                        pass
+            if not caption and not meta_desc and ("login" in low and "checkpoint" in low or "content isn't available" in low):
+                gated = True
+
+    # Fallback via r.jina.ai Markdown reader for profiles or when embed had no caption
+    jina_excerpt = ""
+    if not caption:
+        jina_url = f"https://r.jina.ai/{target_url}"
+        j_txt, j_st, _, _ = _vg_safe_http_get(jina_url, headers={"X-Return-Format": "markdown"}, timeout=9, max_bytes=400_000)
+        if j_st == 200 and j_txt:
+            low_j = j_txt.lower()
+            if "log in" in low_j and ("see photos and videos" in low_j or "sign up for instagram" in low_j) and len(j_txt) < 1500:
+                gated = True
+            else:
+                jina_excerpt = _vg_sanitize_external_text(j_txt, limit=1800)
+
+    combined_text = caption or meta_desc or jina_excerpt
+    if combined_text:
+        hashtags = list(dict.fromkeys(re.findall(r"#([A-Za-z0-9_]{2,40})", combined_text)))[:15]
+        mentions = list(dict.fromkeys(re.findall(r"@([A-Za-z0-9_.]{2,35})", combined_text)))[:10]
+
+    if not combined_text:
+        return {
+            "ok": False,
+            "gated": True,
+            "url": target_url,
+            "error": (
+                "Instagram blocked public access or this post/account requires login (private or gated by Meta). "
+                "Ask the user to paste the caption or upload a screenshot of the reel instead."
+            ),
+        }
+
+    out = {
+        "ok": True,
+        "source": "instagram",
+        "url": target_url,
+        "author": author,
+        "caption": _vg_sanitize_external_text(caption or meta_desc, limit=1800),
+        "page_excerpt": jina_excerpt if not (caption or meta_desc) else "",
+        "hashtags": hashtags,
+        "mentions": mentions,
+        "gated": gated,
+    }
+    return _vg_cache_web_set(cache_key, out)
+
+
+def _vg_html_to_clean_text(html_text: str, base_url: str, link_filter: str = "") -> tuple[str, str, str, list]:
+    """Extract (title, meta_description, main_text, outbound_links) cleanly from raw HTML."""
+    from bs4 import BeautifulSoup
+    soup = BeautifulSoup(html_text, "html.parser")
+    title = ""
+    if soup.title and soup.title.string:
+        title = soup.title.string.strip()
+    og_t = soup.find("meta", attrs={"property": "og:title"})
+    if not title and og_t and og_t.get("content"):
+        title = str(og_t.get("content")).strip()
+
+    meta_desc = ""
+    for sel in ({"property": "og:description"}, {"name": "description"}):
+        el = soup.find("meta", attrs=sel)
+        if el and el.get("content"):
+            meta_desc = str(el.get("content")).strip()
+            break
+
+    # Extract outbound links BEFORE stripping chrome navs inside main/article
+    main_container = soup.select_one("article") or soup.select_one("main") or soup.body or soup
+    links_out = []
+    seen_urls = set()
+    f_low = link_filter.strip().lower()
+    for a in main_container.find_all("a", href=True):
+        href = str(a["href"]).strip()
+        if not href or href.startswith(("#", "javascript:", "mailto:")):
+            continue
+        abs_u = urllib.parse.urljoin(base_url, href)
+        if not re.match(r"^https?://", abs_u, re.I) or abs_u in seen_urls:
+            continue
+        lbl = re.sub(r"\s+", " ", a.get_text(" ", strip=True))
+        if not lbl or len(lbl) < 3:
+            continue
+        if f_low and f_low not in lbl.lower() and f_low not in abs_u.lower():
+            continue
+        seen_urls.add(abs_u)
+        links_out.append({"text": lbl[:90], "url": abs_u})
+        if len(links_out) >= 10:
+            break
+
+    for tag in soup.find_all(["script", "style", "noscript", "svg", "iframe", "template"]):
+        tag.decompose()
+    for tag in main_container.find_all(["nav", "footer", "header", "aside"]):
+        tag.decompose()
+
+    text_blocks = []
+    for infobox in soup.select("table.infobox, .infobox")[:4]:
+        for tr in infobox.find_all("tr")[:16]:
+            th = tr.find("th")
+            td = tr.find("td")
+            if th and td:
+                k = re.sub(r"\s+", " ", th.get_text(" ", strip=True))
+                v = re.sub(r"\s+", " ", td.get_text(" ", strip=True))
+                if k and v and len(k) < 40 and len(v) < 180:
+                    text_blocks.append(f"{k}: {v}")
+
+    for node in main_container.find_all(["h1", "h2", "h3", "p", "li"]):
+        line = re.sub(r"\s+", " ", node.get_text(" ", strip=True))
+        if len(line) >= 18 or node.name in ("h1", "h2", "h3"):
+            if not text_blocks or text_blocks[-1] != line:
+                text_blocks.append(line)
+    clean_body = _vg_sanitize_external_text("\n".join(text_blocks), limit=3600)
+    if len(clean_body) < 120:
+        clean_body = _vg_sanitize_external_text(main_container.get_text("\n", strip=True), limit=3600)
+    return title, meta_desc, clean_body, links_out
+
+
+def _vg_tool_browse_url(url: str, follow_text_filter: str = "") -> dict:
+    """Lite headless HTTP + DOM/Jina Markdown webpage reader for anime sites, news, wikis, and articles."""
+    u = str(url or "").strip()
+    if "youtube.com/" in u.lower() or "youtu.be/" in u.lower():
+        if _vg_extract_youtube_id(u):
+            return _vg_tool_read_youtube(u)
+    if "instagram.com/" in u.lower():
+        return _vg_tool_read_instagram(u)
+
+    ok, clean_url, err = _vg_validate_public_url(u)
+    if not ok:
+        return {"ok": False, "error": err}
+
+    cache_key = f"url:{clean_url}|{follow_text_filter.strip().lower()}"
+    cached = _vg_cache_web_get(cache_key)
+    if cached:
+        return cached
+
+    html_txt, st, final_url, ctype = _vg_safe_http_get(clean_url, timeout=9, max_bytes=1_500_000)
+    title, meta_desc, content, links_out = "", "", "", []
+
+    if st == 200 and html_txt:
+        if "json" in ctype:
+            content = _vg_sanitize_external_text(html_txt, limit=3600)
+        else:
+            title, meta_desc, content, links_out = _vg_html_to_clean_text(html_txt, final_url, follow_text_filter)
+
+    # Escalate to Jina Reader Markdown extraction if direct HTML was blocked, JS-empty, or < 350 chars
+    if st != 200 or len(content) < 350:
+        jina_u = f"https://r.jina.ai/{final_url}"
+        j_txt, j_st, _, _ = _vg_safe_http_get(jina_u, headers={"X-Return-Format": "markdown"}, timeout=10, max_bytes=900_000)
+        if j_st == 200 and j_txt and len(j_txt.strip()) > len(content):
+            lines = j_txt.splitlines()
+            if not title and lines and lines[0].lower().startswith("title:"):
+                title = lines[0].split(":", 1)[1].strip()
+            md_marker = j_txt.find("Markdown Content:")
+            raw_md = j_txt[md_marker + len("Markdown Content:") :] if md_marker != -1 else j_txt
+            content = _vg_sanitize_external_text(raw_md, limit=3800)
+
+    if not content and not meta_desc:
+        return {"ok": False, "url": final_url, "status": st, "error": err or f"Failed to read webpage (HTTP {st})."}
+
+    out = {
+        "ok": True,
+        "url": final_url,
+        "title": title,
+        "description": meta_desc,
+        "content": content or meta_desc,
+        "links": links_out,
+    }
+    return _vg_cache_web_set(cache_key, out)
+
+
+def _vg_tool_web_search(query: str, scope: str = "general") -> dict:
+    """Zero-key live multi-engine search across Bing Web, Google News RSS, Wikipedia, and YouTube."""
+    q = str(query or "").strip()[:240]
+    sc = str(scope or "general").strip().lower()
+    if not q:
+        return {"ok": False, "error": "Search query is required."}
+
+    cache_key = f"search:{sc}:{q.lower()}"
+    cached = _vg_cache_web_get(cache_key)
+    if cached:
+        return cached
+
+    results = []
+    from bs4 import BeautifulSoup
+
+    if sc == "youtube":
+        yt_u = f"https://www.youtube.com/results?search_query={urllib.parse.quote(q)}"
+        html_txt, st, _, _ = _vg_safe_http_get(yt_u, timeout=9, max_bytes=1_800_000)
+        if st == 200 and html_txt:
+            m = re.search(r"ytInitialData\s*=\s*(\{.*?\});</script>", html_txt)
+            if m:
+                try:
+                    ydata = json.loads(m.group(1))
+                    # Recursive light walk for videoRenderer objects
+                    stack = [ydata]
+                    while stack and len(results) < 6:
+                        cur = stack.pop()
+                        if isinstance(cur, dict):
+                            if "videoRenderer" in cur:
+                                vr = cur["videoRenderer"]
+                                vid = vr.get("videoId")
+                                t_runs = ((vr.get("title") or {}).get("runs") or [{}])
+                                ch_runs = ((vr.get("ownerText") or {}).get("runs") or [{}])
+                                if vid:
+                                    results.append({
+                                        "title": str(t_runs[0].get("text") or ""),
+                                        "url": f"https://www.youtube.com/watch?v={vid}",
+                                        "channel": str(ch_runs[0].get("text") or ""),
+                                        "duration": str(((vr.get("lengthText") or {}).get("simpleText")) or ""),
+                                    })
+                            else:
+                                stack.extend(cur.values())
+                        elif isinstance(cur, list):
+                            stack.extend(reversed(cur))
+                except Exception:
+                    pass
+
+    elif sc == "wiki":
+        w_u = (
+            "https://en.wikipedia.org/w/api.php?action=query&list=search"
+            f"&srsearch={urllib.parse.quote(q)}&format=json&srlimit=5"
+        )
+        txt, st, _, _ = _vg_safe_http_get(w_u, timeout=8, max_bytes=300_000)
+        if st == 200 and txt:
+            try:
+                hits = ((json.loads(txt).get("query") or {}).get("search") or [])
+                for h in hits[:5]:
+                    t_str = str(h.get("title") or "")
+                    snip = BeautifulSoup(str(h.get("snippet") or ""), "html.parser").get_text(" ", strip=True)
+                    results.append({
+                        "title": t_str,
+                        "url": f"https://en.wikipedia.org/wiki/{urllib.parse.quote(t_str.replace(' ', '_'))}",
+                        "snippet": snip,
+                    })
+            except Exception:
+                pass
+
+    elif sc == "news":
+        gn_u = f"https://news.google.com/rss/search?q={urllib.parse.quote(q)}&hl=en-US&gl=US&ceid=US:en"
+        xml_txt, st, _, _ = _vg_safe_http_get(gn_u, timeout=8, max_bytes=500_000)
+        if st == 200 and xml_txt:
+            soup = _vg_soup_xml(xml_txt)
+            for item in soup.find_all("item")[:6]:
+                t_el = item.find("title")
+                l_el = item.find("link")
+                d_el = item.find("pubdate")
+                s_el = item.find("source")
+                results.append({
+                    "title": t_el.get_text(strip=True) if t_el else "",
+                    "url": (l_el.get_text(strip=True) if l_el else "").strip(),
+                    "published": d_el.get_text(strip=True) if d_el else "",
+                    "source": s_el.get_text(strip=True) if s_el else "",
+                })
+
+    else:
+        b_u = f"https://www.bing.com/search?q={urllib.parse.quote(q)}"
+        html_txt, st, _, _ = _vg_safe_http_get(b_u, timeout=9, max_bytes=800_000)
+        if st == 200 and html_txt:
+            soup = BeautifulSoup(html_txt, "html.parser")
+            for li in soup.select("li.b_algo")[:6]:
+                a_el = li.select_one("h2 a")
+                p_el = li.select_one(".b_caption p") or li.select_one("p")
+                if not a_el or not a_el.get("href"):
+                    continue
+                results.append({
+                    "title": a_el.get_text(" ", strip=True),
+                    "url": str(a_el["href"]).strip(),
+                    "snippet": p_el.get_text(" ", strip=True) if p_el else "",
+                })
+        # Supplement with Google News RSS or Wikipedia if Bing returns too few hits
+        if len(results) < 2:
+            news_fb = _vg_tool_web_search(q, scope="news")
+            results.extend((news_fb.get("results") or [])[:4])
+            if len(results) < 2:
+                wiki_fb = _vg_tool_web_search(q, scope="wiki")
+                results.extend((wiki_fb.get("results") or [])[:3])
+
+    out = {"ok": True, "query": q, "scope": sc, "results": results[:6], "count": min(len(results), 6)}
+    return _vg_cache_web_set(cache_key, out)
+
+
+def _vg_tool_query_anilist_live(query: str, kb: dict) -> dict:
+    """Query live AniList GraphQL for upcoming seasons, airing countdowns, studios, trailers, and characters."""
+    q = str(query or "").strip()[:160]
+    if not q:
+        return {"ok": False, "error": "Query string is required."}
+    gql = """
+    query ($search: String) {
+      Page(page: 1, perPage: 5) {
+        media(search: $search, type: ANIME, sort: [SEARCH_MATCH, POPULARITY_DESC]) {
+          id
+          title { english romaji native }
+          status
+          format
+          episodes
+          season
+          seasonYear
+          averageScore
+          popularity
+          nextAiringEpisode { episode airingAt timeUntilAiring }
+          studios(isMain: true) { nodes { name } }
+          trailer { id site }
+          description(asHtml: false)
+          characters(perPage: 5, sort: [ROLE, RELEVANCE]) {
+            edges {
+              role
+              node { name { full } }
+              voiceActors(language: JAPANESE, sort: [RELEVANCE]) { name { full } }
+            }
+          }
+        }
+      }
+    }
+    """
+    try:
+        r = _STREAM_SESSION.post(
+            "https://graphql.anilist.co",
+            json={"query": gql, "variables": {"search": q}},
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            timeout=8,
+        )
+        if r.status_code != 200:
+            return {"ok": False, "error": f"AniList HTTP {r.status_code}"}
+        media_list = ((r.json().get("data") or {}).get("Page") or {}).get("media") or []
+    except Exception as err:
+        return {"ok": False, "error": str(err)}
+
+    by_al = kb.get("by_anilist_id") or {}
+    out_items = []
+    for m in media_list:
+        al_id = int(m.get("id") or 0)
+        t = m.get("title") or {}
+        local_match = by_al.get(al_id)
+        chars = []
+        for edge in ((m.get("characters") or {}).get("edges") or []):
+            cname = (((edge.get("node") or {}).get("name") or {}).get("full")) or ""
+            vas = [v.get("name", {}).get("full") for v in (edge.get("voiceActors") or []) if v.get("name", {}).get("full")]
+            if cname:
+                chars.append(f"{cname}" + (f" (CV: {vas[0]})" if vas else ""))
+        tr = m.get("trailer") or {}
+        tr_url = f"https://www.youtube.com/watch?v={tr['id']}" if tr.get("site") == "youtube" and tr.get("id") else None
+        out_items.append({
+            "anilist_id": al_id,
+            "kuroanime_id": local_match["anime_id"] if local_match else None,
+            "title": t.get("english") or t.get("romaji") or "",
+            "title_romaji": t.get("romaji") or "",
+            "status": m.get("status"),
+            "format": m.get("format"),
+            "episodes": m.get("episodes"),
+            "season": f"{m.get('season') or ''} {m.get('seasonYear') or ''}".strip(),
+            "score": round(float(m["averageScore"]) / 10.0, 1) if m.get("averageScore") else None,
+            "next_airing_episode": m.get("nextAiringEpisode"),
+            "studios": [n.get("name") for n in ((m.get("studios") or {}).get("nodes") or []) if n.get("name")],
+            "trailer_url": tr_url,
+            "characters": chars,
+            "synopsis": _vg_sanitize_external_text(re.sub(r"<[^>]+>", " ", str(m.get("description") or "")), limit=420),
+        })
+    return {"ok": True, "query": q, "results": out_items, "count": len(out_items)}
+
+
+def _vg_auto_browse_prompt_urls(user_msg: str, kb: dict) -> str:
+    """Proactively deploy Lite Browser on URLs pasted by the user so LLM never hallucinates link contents."""
+    urls = re.findall(r"https?://[^\s<>\"')]+", str(user_msg or ""), re.I)
+    if not urls:
+        return ""
+    blocks = []
+    seen = set()
+    for raw_u in urls[:2]:
+        if raw_u in seen:
+            continue
+        seen.add(raw_u)
+        try:
+            if "youtube.com/" in raw_u.lower() or "youtu.be/" in raw_u.lower():
+                res = _vg_tool_read_youtube(raw_u) if _vg_extract_youtube_id(raw_u) else _vg_tool_browse_url(raw_u)
+            elif "instagram.com/" in raw_u.lower():
+                res = _vg_tool_read_instagram(raw_u)
+            else:
+                res = _vg_tool_browse_url(raw_u)
+
+            if res.get("source") == "youtube" and res.get("ok"):
+                title_s = res.get("title") or ""
+                matched = _vg_search(kb["items"], query=title_s, limit=3) if title_s else []
+                kuro_hits = ", ".join(f"{_vg_title(m)} [Watch on KuroAnime](#anime/{m['anime_id']})" for m in matched)
+                blocks.append(
+                    f"[YOUTUBE VIDEO DATA FOR {res.get('url')}]\n"
+                    f"Title: {title_s}\n"
+                    f"Channel: {res.get('channel')}\n"
+                    f"DurationSec: {res.get('duration_sec')}\n"
+                    f"Keywords: {', '.join(res.get('keywords') or [])}\n"
+                    f"Description:\n{res.get('description')}\n"
+                    f"Transcript/Captions ({res.get('caption_language') or 'auto'}):\n{res.get('transcript')}\n"
+                    + (f"Matched KuroAnime Titles: {kuro_hits}\n" if kuro_hits else "")
+                )
+            elif res.get("source") == "instagram":
+                if res.get("ok"):
+                    blocks.append(
+                        f"[INSTAGRAM PUBLIC DATA FOR {res.get('url')}]\n"
+                        f"Author: {res.get('author')}\n"
+                        f"Caption: {res.get('caption') or res.get('page_excerpt')}\n"
+                        f"Hashtags: {', '.join(res.get('hashtags') or [])}\n"
+                    )
+                else:
+                    blocks.append(
+                        f"[INSTAGRAM ACCESS STATUS FOR {res.get('url')}]\n"
+                        f"Gated/Blocked: True\nReason: {res.get('error')}\n"
+                    )
+            elif res.get("ok"):
+                title_s = res.get("title") or ""
+                links_s = "; ".join(f"{l['text']} -> {l['url']}" for l in (res.get("links") or [])[:5])
+                blocks.append(
+                    f"[WEBPAGE DATA FOR {res.get('url')}]\n"
+                    f"Title: {title_s}\n"
+                    f"Description: {res.get('description')}\n"
+                    f"Content:\n{res.get('content')}\n"
+                    + (f"Key Outbound Links: {links_s}\n" if links_s else "")
+                )
+            else:
+                blocks.append(f"[URL FETCH STATUS FOR {raw_u}]\nError: {res.get('error')}\n")
+        except Exception as err:
+            blocks.append(f"[URL FETCH ERROR FOR {raw_u}]\nError: {err}\n")
+
+    if not blocks:
+        return ""
+    return (
+        "\nLIVE DEPLOYED BACKEND BROWSER REPORT (Use these EXACT verified facts; do NOT invent details or URLs):\n"
+        + "\n---\n".join(blocks)
+    )
+
+
 def _vg_execute_tool(name, args, kb, ctx):
     items = kb["items"]
     by_id = kb["by_id"]
     args = args or {}
-    if name == "search_catalog":
+    if name == "web_search":
+        return _vg_tool_web_search(args.get("query"), scope=args.get("scope", "general"))
+    elif name == "browse_url":
+        return _vg_tool_browse_url(args.get("url"), follow_text_filter=args.get("link_filter", ""))
+    elif name == "read_youtube":
+        return _vg_tool_read_youtube(args.get("url") or args.get("video_id"))
+    elif name == "read_instagram":
+        return _vg_tool_read_instagram(args.get("url"))
+    elif name == "query_anilist_live":
+        return _vg_tool_query_anilist_live(args.get("query"), kb)
+    elif name == "search_catalog":
         res = _vg_search(
             items,
             genres=args.get("genres"),
@@ -3745,6 +6476,31 @@ def _vg_execute_tool(name, args, kb, ctx):
             return {"error": "Seed anime not found"}
         sims = _vg_find_similar(seed, items, limit=args.get("limit", 5))
         return {"seed": _vg_title(seed), "results": [_vg_card(it, syn_len=140) for it in sims]}
+    elif name == "identify_anime_from_description":
+        desc = str(args.get("description") or "").strip().lower()
+        cands = _vg_identify_scene_candidates(desc, items, kb=kb, limit=5)
+        out = []
+        for _, it, matched_ep, _ in cands:
+            out.append({
+                "anime_id": it["anime_id"],
+                "title": _vg_title(it),
+                "matched_episode": matched_ep or 1,
+                "score": it.get("score"),
+                "genres": it.get("genres"),
+                "synopsis": (it.get("synopsis") or "")[:360]
+            })
+        return {"identified_candidates": out}
+    elif name == "watch_trailer":
+        q = str(args.get("title") or "").strip()
+        it = _vg_resolve_target(q, kb, ctx)
+        if not it:
+            return {"error": f"Anime '{q}' not found in database."}
+        return {
+            "action_queued": True,
+            "type": "trailer",
+            "anime_id": int(it["anime_id"]),
+            "title": _vg_title(it)
+        }
     elif name == "get_user_profile":
         t = _vg_taste(kb, ctx)
         return {"watched_titles": t["titles"], "top_genres": t["top_genres"]}
@@ -3770,13 +6526,53 @@ def _vg_execute_tool(name, args, kb, ctx):
             "title": _vg_title(it) if it else "Anime"
         }
     elif name == "add_to_my_list":
+        raw_ids = args.get("anime_ids")
+        if isinstance(raw_ids, list) and raw_ids:
+            batch_items = []
+            seen_ids = set()
+            for raw_id in raw_ids[:30]:
+                try:
+                    aid_i = int(raw_id)
+                except Exception:
+                    continue
+                if aid_i in seen_ids:
+                    continue
+                it = by_id.get(aid_i)
+                if not it:
+                    continue
+                seen_ids.add(aid_i)
+                batch_items.append({
+                    "anime_id": aid_i,
+                    "title": _vg_title(it),
+                    "poster": it.get("poster_large") or it.get("poster_url") or "",
+                    "anime_type": it.get("type") or "TV",
+                    "anilist_score": it.get("score"),
+                })
+            if not batch_items:
+                return {"error": "None of the provided anime_ids were found in the catalog."}
+            return {
+                "action_queued": True,
+                "type": "add_many_to_list",
+                "items": batch_items,
+                "count": len(batch_items),
+                "titles": [b["title"] for b in batch_items],
+            }
         aid = args.get("anime_id")
-        it = by_id.get(int(aid)) if aid else None
+        try:
+            aid_i = int(aid)
+        except Exception:
+            return {"error": "Provide anime_id (integer) or anime_ids (array of integers)."}
+        it = by_id.get(aid_i)
+        if not it:
+            return {"error": f"Anime #{aid_i} not found in catalog."}
         return {
             "action_queued": True,
             "type": "add_to_list",
-            "anime_id": int(aid),
-            "title": _vg_title(it) if it else "Anime"
+            "anime_id": aid_i,
+            "title": _vg_title(it),
+            "poster": it.get("poster_large") or it.get("poster_url") or "",
+            "anime_type": it.get("type") or "TV",
+            "anilist_score": it.get("score"),
         }
     elif name == "remove_from_my_list":
         aid = args.get("anime_id")
@@ -3847,6 +6643,28 @@ _GEMINI_TOOLS_DECLARATIONS = [
         }
     },
     {
+        "name": "identify_anime_from_description",
+        "description": "Identify an anime (and specific episode if applicable) from a user's scene description, plot summary, character traits, or vague memory.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "description": {"type": "STRING", "description": "The full scene, plot, or character description from the user."}
+            },
+            "required": ["description"]
+        }
+    },
+    {
+        "name": "watch_trailer",
+        "description": "Open an anime's detail page and immediately play its official trailer in the browser.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "title": {"type": "STRING", "description": "Exact or approximate title or description of the anime."}
+            },
+            "required": ["title"]
+        }
+    },
+    {
         "name": "get_user_profile",
         "description": "Get the user's continue watching history, saved watchlist, and taste preferences.",
         "parameters": {
@@ -3881,13 +6699,13 @@ _GEMINI_TOOLS_DECLARATIONS = [
     },
     {
         "name": "add_to_my_list",
-        "description": "Add an anime to the user's saved watchlist / library.",
+        "description": "Add one anime OR a batch list of multiple anime (e.g. 5, 10, 20 shows) to the user's saved library / watchlist in one call.",
         "parameters": {
             "type": "OBJECT",
             "properties": {
-                "anime_id": {"type": "INTEGER", "description": "Numeric KuroAnime ID"}
-            },
-            "required": ["anime_id"]
+                "anime_id": {"type": "INTEGER", "description": "Single numeric KuroAnime ID to add"},
+                "anime_ids": {"type": "ARRAY", "items": {"type": "INTEGER"}, "description": "Array of multiple KuroAnime IDs (up to 30) to batch-add in one step"}
+            }
         }
     },
     {
@@ -3923,6 +6741,63 @@ _GEMINI_TOOLS_DECLARATIONS = [
                 "query": {"type": "STRING", "description": "Search query"}
             },
             "required": ["view"]
+        }
+    },
+    {
+        "name": "read_youtube",
+        "description": "Read a YouTube anime video, trailer, AMV, short, or review URL via the backend lite reader: fetches title, channel, description, chapters, and spoken caption/subtitle transcript.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "url": {"type": "STRING", "description": "Full YouTube URL (watch?v=, youtu.be/, /shorts/) or 11-char video ID"}
+            },
+            "required": ["url"]
+        }
+    },
+    {
+        "name": "read_instagram",
+        "description": "Read a public Instagram post, reel, or profile URL via the backend lite reader to extract caption, author, hashtags, mentions, and identify any anime referenced.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "url": {"type": "STRING", "description": "Instagram post/reel/profile URL or @username"}
+            },
+            "required": ["url"]
+        }
+    },
+    {
+        "name": "browse_url",
+        "description": "Deploy Vegeta's backend lite browser to visit and read any public anime webpage, article, wiki, news story, or link found via search (extracts main text + outbound links to follow).",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "url": {"type": "STRING", "description": "Public http:// or https:// webpage URL to read"},
+                "link_filter": {"type": "STRING", "description": "Optional keyword to filter relevant outbound links on the page"}
+            },
+            "required": ["url"]
+        }
+    },
+    {
+        "name": "web_search",
+        "description": "Search the live web for anime news, season release dates, character trivia, YouTube videos, or Wikipedia articles, then follow up with browse_url or read_youtube.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "query": {"type": "STRING", "description": "Web search query"},
+                "scope": {"type": "STRING", "description": "'general' (Bing web), 'news' (Google News), 'wiki' (Wikipedia), or 'youtube' (YouTube video search)"}
+            },
+            "required": ["query"]
+        }
+    },
+    {
+        "name": "query_anilist_live",
+        "description": "Query live AniList GraphQL for real-time upcoming seasons, next airing countdowns, studios, trailers, and voice actors, auto-matched to KuroAnime catalog IDs.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "query": {"type": "STRING", "description": "Anime title to query live on AniList"}
+            },
+            "required": ["query"]
         }
     }
 ]
@@ -4205,8 +7080,59 @@ def _vg_handle_saiyan_banter(low):
     return None
 
 
+def _vg_find_char_lore_matches(low: str, kb: dict, active_anime: dict | None = None, limit: int = 3) -> list[dict]:
+    """Resolve character lore dossiers from AniList/MAL trained knowledge across name variants."""
+    lore_map = kb.get("char_lore_by_key") or {}
+    if not lore_map or not low:
+        return []
+    clean_q = re.sub(
+        r"\b(who is|whos|who's|tell me about|what anime is|which anime is|from|the character|character|anime|voice actor|seiyuu|who voices|who voice|voiced by|voice of|japanese voice|of|does|did)\b",
+        " ",
+        low,
+    )
+    clean_q = re.sub(r"[^a-z0-9\s]", " ", clean_q).strip()
+    clean_q = re.sub(r"\s+", " ", clean_q)
+    toks = [t for t in clean_q.split() if len(t) >= 2 and t not in _VEGETA_STOPWORDS]
+    if not toks and not clean_q:
+        return []
+
+    raw_hits = []
+    seen_cids = set()
+    cands_to_try = []
+    if clean_q in lore_map:
+        cands_to_try.append(clean_q)
+    if len(toks) >= 2:
+        for idx in range(len(toks) - 1):
+            p = f"{toks[idx]} {toks[idx + 1]}"
+            p_rev = f"{toks[idx + 1]} {toks[idx]}"
+            cands_to_try.extend([p, p_rev])
+    for t in toks:
+        if len(t) >= 4:
+            cands_to_try.append(t)
+
+    for key in dict.fromkeys(cands_to_try):
+        for rec in lore_map.get(key, [])[:6]:
+            cid = rec.get("cid") or id(rec)
+            if cid not in seen_cids:
+                seen_cids.add(cid)
+                raw_hits.append(rec)
+
+    if active_anime and raw_hits:
+        act_fran = active_anime.get("franchise")
+        act_aid = active_anime.get("anime_id")
+        raw_hits.sort(
+            key=lambda r: (
+                1 if (r.get("item") and (r["item"]["anime_id"] == act_aid or (act_fran and r["item"].get("franchise") == act_fran))) else 0,
+                1 if r.get("r") == "M" else 0,
+                int(r.get("fav") or 0),
+            ),
+            reverse=True,
+        )
+    return raw_hits[:limit]
+
+
 def _vg_handle_character_inquiry(low, active_anime, kb):
-    # 1. Check direct character matches
+    # 1. Check direct curated character matches
     matched_char = None
     for k, c in ANIME_CHARACTER_LORE.items():
         for al in c["aliases"]:
@@ -4243,9 +7169,46 @@ def _vg_handle_character_inquiry(low, active_anime, kb):
                 matched_char = ANIME_CHARACTER_LORE["itachi"]
 
     if not matched_char:
-        # 3. Fallback to MAL/AniList-trained character_index across both servers
+        # 3. Check MAL/AniList trained deep character lore database (4,500+ rich profiles)
+        is_char_intent = any(k in low for k in [
+            "who is", "whos", "who's", "tell me about", "what anime is", "which anime is",
+            "character", "backstory", "abilities", "powers", "magic of",
+        ])
+        if is_char_intent:
+            lore_hits = _vg_find_char_lore_matches(low, kb, active_anime=active_anime, limit=1)
+            if lore_hits and lore_hits[0].get("item"):
+                rc = lore_hits[0]
+                it = rc["item"]
+                an_title = it.get("title_english") or it.get("title") or rc.get("t") or "Anime"
+                role_label = "Main Character" if rc.get("r") == "M" else "Supporting Character"
+                nat = f" ({rc['nat']})" if rc.get("nat") else ""
+                meta_bits = [f"**{role_label}** in **{an_title}** (★ {it.get('score')}/10, {it.get('episode_count')} eps)"]
+                if rc.get("g"):
+                    meta_bits.append(f"**Gender:** {rc['g']}")
+                if rc.get("age"):
+                    meta_bits.append(f"**Age:** {rc['age']}")
+                if rc.get("va"):
+                    meta_bits.append(f"**Japanese Seiyuu:** {rc['va']}")
+                aliases = ", ".join((rc.get("a") or [])[:3])
+                alias_line = f"- **Known Aliases:** {aliases}\n" if aliases else ""
+                bio = (rc.get("bio") or "").strip()
+                bio = re.sub(r"^(?:Details\s+Clubs\s+Pictures\s*)+", "", bio, flags=re.I).strip()
+                bio_line = f"\n{bio}\n" if bio else f"\n{(it.get('synopsis') or '')[:260]}\n"
+                reply = (
+                    f"## Prince Vegeta's Saiyan Scouter • {rc['n']}{nat}\n\n"
+                    f"Hmph! Look closely at the archives for **{rc['n']}**:\n\n"
+                    f"- {' • '.join(meta_bits)}\n"
+                    f"{alias_line}"
+                    f"{bio_line}\n"
+                    f"Stream their battles on KuroAnime now:\n\n"
+                    f"- [Watch {an_title} on KuroAnime](#anime/{it['anime_id']})"
+                )
+                action = {"type": "play", "anime_id": it["anime_id"], "episode": 1, "time": 0, "title": an_title}
+                return reply, action
+
+        # 4. Fallback to full MAL/AniList character_index (16,000+ characters)
         char_idx = kb.get("character_index") or {}
-        if char_idx and any(k in low for k in ["who is", "whos", "who's", "tell me about", "what anime is", "which anime is", "character"]):
+        if char_idx and is_char_intent:
             clean_q = re.sub(
                 r"\b(who is|whos|who's|tell me about|what anime is|which anime is|from|the character|character|anime)\b",
                 " ",
@@ -4257,7 +7220,6 @@ def _vg_handle_character_inquiry(low, active_anime, kb):
             if clean_q in char_idx:
                 best_char_hit = char_idx[clean_q][0]
             elif q_tokens:
-                # Try 2-word and 1-word combinations against character_index
                 for n in (2, 1):
                     for idx in range(len(q_tokens) - n + 1):
                         cand = " ".join(q_tokens[idx : idx + n])
@@ -4745,7 +7707,9 @@ def _vg_handle_quote_inquiry(low: str, kb: dict):
 
 
 def _vg_handle_seiyuu_inquiry(low: str, kb: dict):
-    is_va_phrase = any(k in low for k in ["voice actor", "seiyuu", "who voices", "who voice", "voiced by", "voice of", "japanese voice", "english voice", "actor"])
+    is_va_phrase = bool(re.search(r"\b(voice\s+actor|seiyuu|voiced?|voices|voicing|who\s+voice[ds]?)\b", low)) or any(
+        k in low for k in ["voice actor", "seiyuu", "who voices", "who voice", "voiced by", "voice of", "japanese voice", "english voice"]
+    )
     for k, va in VOICE_ACTOR_LORE.items():
         if k in low or (is_va_phrase and any(tok in low for tok in k.split() if len(tok) >= 4)):
             matched_item = kb.get("by_id", {}).get(va["top_anime_id"])
@@ -4762,6 +7726,67 @@ def _vg_handle_seiyuu_inquiry(low: str, kb: dict):
             lines.append(f"\n{va['vegeta_take']}\n\nStream their peak battle performance on KuroAnime:\n\n- [Watch {va['top_anime_title']} on KuroAnime](#anime/{aid})")
             act = {"type": "play", "anime_id": aid, "episode": 1, "time": 0, "title": va["top_anime_title"]}
             return "\n".join(lines), act
+
+    # Dynamic MAL/AniList Seiyuu & "Who voices character?" Lookup across 4,500+ trained characters
+    if is_va_phrase:
+        seiyuu_idx = kb.get("seiyuu_index") or {}
+        clean_q = re.sub(
+            r"\b(voice actor|seiyuu|who voices|who voice|voiced by|voice of|japanese voice|english voice|actor|is|the|in|anime|did|does)\b",
+            " ",
+            low,
+        )
+        clean_q = re.sub(r"[^a-z0-9\s]", " ", clean_q).strip()
+        va_toks = [t for t in clean_q.split() if len(t) >= 3]
+        matched_va_roles = None
+        if clean_q in seiyuu_idx:
+            matched_va_roles = seiyuu_idx[clean_q]
+        elif len(va_toks) >= 2:
+            for idx in range(len(va_toks) - 1):
+                p1 = f"{va_toks[idx]} {va_toks[idx + 1]}"
+                p2 = f"{va_toks[idx + 1]} {va_toks[idx]}"
+                matched_va_roles = seiyuu_idx.get(p1) or seiyuu_idx.get(p2)
+                if matched_va_roles:
+                    break
+        if matched_va_roles:
+            va_name = matched_va_roles[0][0]
+            first_it = matched_va_roles[0][2]
+            top_title = first_it.get("title_english") or first_it.get("title")
+            lines = [
+                f"## Prince Vegeta's Saiyan Scouter • {va_name} Seiyuu Dossier\n\n"
+                f"Hmph! **{va_name}** commands the voices of these warriors in KuroAnime's archives:\n"
+            ]
+            seen_an = set()
+            for _, ch_name, an_it, _ in matched_va_roles:
+                if an_it["anime_id"] in seen_an:
+                    continue
+                seen_an.add(an_it["anime_id"])
+                an_t = an_it.get("title_english") or an_it.get("title")
+                lines.append(f"- **{ch_name}** in **{an_t}** • [Watch on KuroAnime](#anime/{an_it['anime_id']})")
+                if len(seen_an) >= 6:
+                    break
+            act = {"type": "play", "anime_id": first_it["anime_id"], "episode": 1, "time": 0, "title": top_title}
+            return "\n".join(lines), act
+
+        # Otherwise check if user asked "who voices <character>?"
+        lore_hits = _vg_find_char_lore_matches(low, kb, limit=1)
+        if lore_hits and lore_hits[0].get("va") and lore_hits[0].get("item"):
+            rc = lore_hits[0]
+            va_name = rc["va"]
+            an_it = rc["item"]
+            an_t = an_it.get("title_english") or an_it.get("title")
+            va_key = re.sub(r"[^a-z0-9\s]", " ", va_name.lower()).strip()
+            other_roles = [
+                f"**{cn}** (*{oit.get('title_english') or oit.get('title')}*)"
+                for _, cn, oit, _ in seiyuu_idx.get(va_key, [])[:5]
+                if cn != rc["n"]
+            ][:3]
+            other_str = ("\n\nOther notable roles by **" + va_name + "**: " + ", ".join(other_roles) + ".") if other_roles else ""
+            reply = (
+                f"Hmph! **{rc['n']}** in **{an_t}** is voiced in Japanese by **{va_name}**!{other_str}\n\n"
+                f"- [Watch {an_t} on KuroAnime](#anime/{an_it['anime_id']})"
+            )
+            act = {"type": "play", "anime_id": an_it["anime_id"], "episode": 1, "time": 0, "title": an_t}
+            return reply, act
     return None
 
 
@@ -4804,6 +7829,126 @@ def _vg_handle_franchise_watch_order(low: str, kb: dict):
     return None
 
 
+def _vg_lens_format_candidates(image_result: dict, limit: int = 3) -> list[dict]:
+    """Collect distinct anime candidates across all visual engines for Google-Lens output."""
+    if not isinstance(image_result, dict):
+        return []
+    out: list[dict] = []
+    seen_fran: set[str] = set()
+    sources = [
+        image_result.get("top_candidates") or [],
+        ([image_result["best_char_match"]] if image_result.get("best_char_match") else []),
+        image_result.get("trace_candidates") or [],
+        image_result.get("poster_matches") or [],
+    ]
+    for lst in sources:
+        for c in lst:
+            if not isinstance(c, dict):
+                continue
+            it = c.get("matched_item")
+            if not it:
+                continue
+            fk = str(it.get("franchise") or it["anime_id"])
+            if fk in seen_fran:
+                continue
+            seen_fran.add(fk)
+            out.append(c)
+            if len(out) >= limit:
+                return out
+    return out
+
+
+def _vg_lens_response_from_result(image_result: Optional[dict], kb: dict) -> tuple[str, Optional[dict]]:
+    """Build a dynamic Google-Lens-style response with ranked matches & visual traits (never a canned dead-end)."""
+    cands = _vg_lens_format_candidates(image_result or {}, limit=3)
+    vtags = [t for t in ((image_result or {}).get("vision_tags") or []) if t][:8]
+    vchars = [c[0] for c in ((image_result or {}).get("vision_characters") or []) if c]
+    bcm = (image_result or {}).get("best_char_match")
+    ep_hint = int((image_result or {}).get("episode") or 1)
+
+    if bcm and bcm.get("matched_item"):
+        it = bcm["matched_item"]
+        score_pct = int(float(bcm.get("score") or 0.75) * 100)
+        char_list = bcm.get("characters_list") or ([bcm["character"]] if bcm.get("character") else [])
+        if len(char_list) > 1:
+            char_display = ", ".join(f"**{c}**" for c in char_list[:-1]) + f", and **{char_list[-1]}**"
+        else:
+            char_display = f"**{bcm.get('character') or 'Identified Subject'}**"
+        display_title = _vg_title(it)
+        tags_line = f"- **Visual Cues:** {', '.join(vtags[:6])}\n" if vtags else ""
+        syn = re.sub(r"<[^>]+>", "", (it.get("synopsis") or "")).strip()
+        syn_snip = (syn[:200].rsplit(" ", 1)[0] + "...") if len(syn) > 200 else syn
+        syn_line = f"- **The Prince's Verdict:** {syn_snip}\n" if syn_snip else ""
+
+        alt_lines = []
+        for alt in cands[1:3]:
+            alt_it = alt.get("matched_item")
+            if alt_it and alt_it["anime_id"] != it["anime_id"]:
+                alt_sc = int(float(alt.get("score") or 0) * 100)
+                alt_ch = alt.get("character") or "Visual similarity"
+                alt_lines.append(
+                    f"- **{_vg_title(alt_it)}** ({alt_ch} · ~{alt_sc}%) — [Watch on KuroAnime](#anime/{alt_it['anime_id']})"
+                )
+
+        if score_pct >= 84:
+            header = "## Prince Vegeta's Saiyan Scouter • Visual Match Confirmed!"
+            lead = f"My Scouter locks onto {char_display} from **{display_title}** (**{score_pct}%** Lens match)!"
+            action = {
+                "type": "play",
+                "anime_id": it["anime_id"],
+                "episode": ep_hint,
+                "time": int((image_result or {}).get("from_seconds") or 0),
+                "title": display_title,
+            }
+        else:
+            header = "## Prince Vegeta's Visual Lens • Top Candidate Matches"
+            lead = f"Hmph. This frame aligns closest with {char_display} in **{display_title}** (**{score_pct}%** visual probability)."
+            action = None
+
+        parts = [
+            f"{header}\n\n{lead}\n",
+            f"- **Rating:** ★ {it.get('score') or '8.0'}/10 • {it.get('episode_count') or '?'} Episodes ({it.get('type') or 'TV'})",
+            f"- **Genres:** {it.get('genres') or 'Anime'}",
+        ]
+        if tags_line:
+            parts.append(tags_line.rstrip("\n"))
+        if syn_line:
+            parts.append(syn_line.rstrip("\n"))
+        parts.append(f"\n- [Watch on KuroAnime](#anime/{it['anime_id']}?ep={ep_hint})")
+        if alt_lines:
+            parts.append("\n### Other Visually Similar Series\n" + "\n".join(alt_lines))
+        return "\n".join(parts), action
+
+    # Lower-confidence or multi-candidate visual cues — surface top Lens possibilities + traits cleanly
+    if cands:
+        lines = ["## Prince Vegeta's Visual Lens • Closest Series Candidates\n"]
+        if vtags:
+            lines.append(f"**Detected Visual Cues:** `{'`, `'.join(vtags[:6])}`\n")
+        for idx, c in enumerate(cands, 1):
+            cit = c["matched_item"]
+            csc = int(float(c.get("score") or 0.5) * 100)
+            c_desc = c.get("character") or f"Visual resemblance ({c.get('source') or 'lens'})"
+            lines.append(
+                f"{idx}. **{_vg_title(cit)}** — {c_desc} (~{csc}%) • [Watch on KuroAnime](#anime/{cit['anime_id']})"
+            )
+        lines.append("\nPick the matching series above, or share a brighter frame / one plot detail and I'll narrow it to the exact episode!")
+        return "\n".join(lines), None
+
+    trait_txt = f"Visual traits spotted: `{'`, `'.join(vtags[:6])}`." if vtags else "The crop is tightly framed or heavily stylized."
+    char_txt = f" Possible name hints: **{', '.join(vchars[:3])}**." if vchars else ""
+    picks = kb["items"][:3] if kb.get("items") else []
+    fallback_links = "\n".join(
+        f"- **{_vg_title(p)}** ({p.get('genres') or 'Anime'}) • [Watch on KuroAnime](#anime/{p['anime_id']})"
+        for p in picks
+    )
+    return (
+        f"## Prince Vegeta's Visual Lens • Trait Scan\n\n"
+        f"{trait_txt}{char_txt} Drop one clue (hair/eye color, weapon, or scene context) or a wider crop so I can lock the exact anime instantly!\n\n"
+        + (f"### Trending Catalog Picks\n{fallback_links}" if fallback_links else ""),
+        None,
+    )
+
+
 def _generate_vegeta_response(user_msg: str, kb: dict, user_context: dict = None, image_search_result: dict = None, history: list = None) -> tuple:
     """Generate intelligent, conversational in-character Prince Vegeta response grounded in live anime archives and multi-turn context."""
     items = kb["items"]
@@ -4839,31 +7984,12 @@ def _generate_vegeta_response(user_msg: str, kb: dict, user_context: dict = None
         }
         return reply, action
 
-    if image_search_result and image_search_result.get("best_char_match"):
-        bcm = image_search_result["best_char_match"]
-        score_pct = int(bcm["score"] * 100)
-        char_name = bcm["character"]
-        anime_name = bcm["anime_title"]
-        it = bcm.get("matched_item")
-        if it:
-            display_title = it["title_english"] or it["title"]
-            reply = (
-                f"## Prince Vegeta's Saiyan Scouter • Character Match Confirmed!\n\n"
-                f"Hmph! My MyAnimeList character database locks onto **{char_name}** from **{display_title}** (**{score_pct}%** portrait match)!\n\n"
-                f"- **Rating:** ★ {it['score']}/10\n"
-                f"- **Genres:** {it['genres']}\n"
-                f"- [Watch on KuroAnime](#anime/{it['anime_id']}?ep=1)"
-            )
-            action = {
-                "type": "play",
-                "anime_id": it["anime_id"],
-                "episode": 1,
-                "time": 0,
-                "title": display_title,
-            }
-            return reply, action
-        reply = f"Hmph! My MyAnimeList character database locks onto **{char_name}** from **{anime_name}** (**{score_pct}%** portrait match)!"
-        return reply, None
+    if image_search_result and (
+        image_search_result.get("best_char_match")
+        or image_search_result.get("top_candidates")
+        or image_search_result.get("vision_tags")
+    ):
+        return _vg_lens_response_from_result(image_search_result, kb)
 
     # 0. Agentic Play Command Execution
     play_action = _detect_play_intent(user_msg, items, user_context)
@@ -4934,6 +8060,31 @@ def _generate_vegeta_response(user_msg: str, kb: dict, user_context: dict = None
                 "title": plot_item["title_english"] or plot_item["title"]
             }
             return reply, action
+
+    if _vg_is_scene_or_plot_query(msg_low):
+        scene_cands = _vg_identify_scene_candidates(msg_low, items, kb=kb, limit=3)
+        if scene_cands:
+            _, p_item, p_ep, _ = scene_cands[0]
+            p_ep = p_ep or 1
+            p_title = _vg_title(p_item)
+            p_aid = p_item["anime_id"]
+            syn = re.sub(r"<[^>]+>", "", (p_item.get("synopsis") or "A renowned battle recorded in the archives.")).strip()
+            if len(syn) > 260:
+                syn = syn[:257].rsplit(" ", 1)[0] + "..."
+            genres_str = p_item.get("genres") or "Action, Fantasy"
+            score_val = p_item.get("score") or "8.6+"
+            out_txt = (
+                f"Hmph! You describe the scene well enough—my Royal Scouter locked onto that plot signature immediately!\n\n"
+                f"🔥 **Identified Anime: [{p_title}](#anime/{p_aid}?ep={p_ep})**\n"
+                f"- **Power Rating:** ⭐ `{score_val}` | **Format:** `{p_item.get('type') or 'TV'}` (`{p_item.get('episode_count') or '?'} eps`)\n"
+                f"- **Genres:** {genres_str}\n"
+                f"- **Synopsis:** {syn}\n\n"
+                f"👉 **[Watch {p_title} (Ep {p_ep}) on KuroAnime](#anime/{p_aid}?ep={p_ep})**"
+            )
+            if len(scene_cands) > 1:
+                alts = [f"**[{_vg_title(r_it)}](#anime/{r_it['anime_id']}?ep={r_ep or 1})**" for _, r_it, r_ep, _ in scene_cands[1:3]]
+                out_txt += f"\n\n⚡ *Other closest Scouter matches:* {', '.join(alts)}"
+            return out_txt
 
     # 2. Character & Lore Inquiries (who is tanjiro, who is his sister, why did sasuke leave, gojo, sukuna, etc.)
     char_inq = _vg_handle_character_inquiry(msg_low, active_anime, kb)
@@ -5035,8 +8186,34 @@ def _generate_vegeta_response(user_msg: str, kb: dict, user_context: dict = None
         if specific:
             return _vg_generate_human_anime_review(specific)
 
-    # 9. Explicit Recommendations Request (ONLY if user actually asked for recommendations!)
+    # 8.5. Fallback Scene / Plot Identification before genre recommendations
     is_rec_query = bool(re.search(r"\b(recommend|suggest|what should i watch|give me (?:an|some)|top anime|best anime to watch|what to watch|good anime to watch|surprise me)\b", msg_low))
+    if not is_rec_query and len(msg_low.split()) >= 5:
+        scene_cands = _vg_identify_scene_candidates(msg_low, items, kb=kb, limit=3)
+        if scene_cands:
+            _, p_item, p_ep, _ = scene_cands[0]
+            p_ep = p_ep or 1
+            p_title = _vg_title(p_item)
+            p_aid = p_item["anime_id"]
+            syn = re.sub(r"<[^>]+>", "", (p_item.get("synopsis") or "A renowned battle recorded in the archives.")).strip()
+            if len(syn) > 260:
+                syn = syn[:257].rsplit(" ", 1)[0] + "..."
+            genres_str = p_item.get("genres") or "Action, Fantasy"
+            score_val = p_item.get("score") or "8.6+"
+            out_txt = (
+                f"Hmph! Based on that description, my Royal Scouter has locked onto your target!\n\n"
+                f"🔥 **Identified Anime: [{p_title}](#anime/{p_aid}?ep={p_ep})**\n"
+                f"- **Power Rating:** ⭐ `{score_val}` | **Format:** `{p_item.get('type') or 'TV'}` (`{p_item.get('episode_count') or '?'} eps`)\n"
+                f"- **Genres:** {genres_str}\n"
+                f"- **Synopsis:** {syn}\n\n"
+                f"👉 **[Watch {p_title} (Ep {p_ep}) on KuroAnime](#anime/{p_aid}?ep={p_ep})**"
+            )
+            if len(scene_cands) > 1:
+                alts = [f"**[{_vg_title(r_it)}](#anime/{r_it['anime_id']}?ep={r_ep or 1})**" for _, r_it, r_ep, _ in scene_cands[1:3]]
+                out_txt += f"\n\n⚡ *Other closest Scouter matches:* {', '.join(alts)}"
+            return out_txt, None
+
+    # 9. Explicit Recommendations Request (ONLY if user actually asked for recommendations!)
     detected_genres = _detect_query_genres(msg_low)
 
     if is_rec_query or detected_genres:
@@ -5091,17 +8268,149 @@ def _generate_vegeta_response(user_msg: str, kb: dict, user_context: dict = None
     ), None
 
 
+_CLINE_API_BASE = "https://api.cline.bot/api/v1"
+_CLINE_MODELS_CACHE = {"models": [], "ts": 0.0, "total": 0}
+_CLINE_BAD_MODELS = {}
+_CLINE_MODELS_TTL_SEC = 1800.0
+_CLINE_BAD_MODEL_TTL_SEC = 600.0
+_OPENAI_TOOLS_CACHE = None
+
+
+def _vg_load_local_env() -> None:
+    """Load local .env files safely (without overwriting explicit system env vars when non-empty)."""
+    env_files = [".env.local", ".env", "anime_app/web/.env.local", "anime_app/web/.env"]
+    try:
+        from dotenv import load_dotenv
+        for _ef in env_files:
+            if os.path.exists(_ef):
+                load_dotenv(_ef, override=False)
+    except Exception:
+        pass
+    for _ef in env_files:
+        if not os.path.exists(_ef):
+            continue
+        try:
+            with open(_ef, "r", encoding="utf-8", errors="ignore") as _f:
+                for _raw in _f:
+                    _line = _raw.strip()
+                    if not _line or _line.startswith("#") or "=" not in _line:
+                        continue
+                    _k, _v = _line.split("=", 1)
+                    _k = _k.strip()
+                    _v = _v.strip().strip('"').strip("'")
+                    if _k and _v and not os.environ.get(_k):
+                        os.environ[_k] = _v
+        except Exception:
+            pass
+
+
+def _vg_get_cline_api_key(body: Optional[dict] = None) -> str:
+    """Resolve Cline API key from optional request body or environment."""
+    if isinstance(body, dict):
+        client_cline = (body.get("clineKey") or "").strip()
+        if client_cline:
+            return client_cline
+    return (
+        os.environ.get("CLINE_API_KEY")
+        or os.environ.get("VITE_CLINE_API_KEY")
+        or ""
+    ).strip()
+
+
+def _vg_fetch_cline_free_models(api_key: str, force_refresh: bool = False) -> list:
+    """Dynamically fetch and rank `:free` chat models from Cline `/api/v1/models`."""
+    if not api_key:
+        return []
+    now = _time.time()
+    cached = _CLINE_MODELS_CACHE.get("models") or []
+    if not force_refresh and cached and (now - float(_CLINE_MODELS_CACHE.get("ts") or 0.0)) < _CLINE_MODELS_TTL_SEC:
+        return cached
+
+    raw_models = []
+    try:
+        res = _STREAM_SESSION.get(
+            f"{_CLINE_API_BASE}/models",
+            headers={"Authorization": f"Bearer {api_key}", "Accept": "application/json"},
+            timeout=10,
+        )
+        if res.status_code == 200:
+            payload = res.json()
+            raw_models = payload.get("data") or payload.get("models") or []
+            _CLINE_MODELS_CACHE["total"] = len(raw_models)
+    except Exception as err:
+        print(f"Cline /models fetch failed: {err}")
+        if cached:
+            return cached
+        return []
+
+    preferred_ids = (
+        "baidu/ernie-5.5-flash-preview:free",
+        "particle-ai/particle-1:free",
+        "liquid/lfm-3-1.7b:free",
+        "google/gemma-4-31b-it:free",
+        "google/gemma-4-26b-a4b-it:free",
+    )
+    preferred_rank = {mid: idx for idx, mid in enumerate(preferred_ids)}
+
+    free_models = []
+    for item in raw_models:
+        if not isinstance(item, dict):
+            continue
+        mid = str(item.get("id") or "").strip()
+        if not mid:
+            continue
+        pricing = item.get("pricing") or {}
+        is_zero_price = str(pricing.get("prompt", "")).strip() == "0" and str(pricing.get("completion", "")).strip() == "0"
+        if not (mid.endswith(":free") or is_zero_price):
+            continue
+        arch = item.get("architecture") or {}
+        in_mods = [str(m).lower() for m in (arch.get("input_modalities") or [])]
+        sup_params = [str(p).lower() for p in (item.get("supported_parameters") or [])]
+        supports_images = ("image" in in_mods) or any(tok in mid.lower() for tok in ("-vl", "omni", "vision"))
+        supports_tools = ("tools" in sup_params) or (mid in ("baidu/ernie-5.5-flash-preview:free", "particle-ai/particle-1:free"))
+        free_models.append({
+            "id": mid,
+            "name": str(item.get("name") or mid),
+            "supports_images": supports_images,
+            "supports_tools": supports_tools,
+            "context_length": int(item.get("context_length") or 0),
+        })
+
+    def _sort_key(entry: dict):
+        mid = entry["id"]
+        if mid in preferred_rank:
+            return (0, preferred_rank[mid], mid)
+        tool_tier = 1 if entry["supports_tools"] else 2
+        speed_hint = 0 if any(t in mid.lower() for t in ("flash", "mini", "nano", "lightning", "1.7b", "1:")) else 1
+        return (tool_tier, speed_hint, mid)
+
+    free_models.sort(key=_sort_key)
+    _CLINE_MODELS_CACHE["models"] = free_models
+    _CLINE_MODELS_CACHE["ts"] = now
+    return free_models
+
+
 @router.get("/ai/status")
 def ai_status():
+    _vg_load_local_env()
     kb = get_vegeta_full_knowledge()
     env_gemini_key = (os.environ.get("GEMINI_API_KEY") or os.environ.get("VITE_GEMINI_API_KEY") or "").strip()
+    env_cline_key = _vg_get_cline_api_key()
+    cline_free = _vg_fetch_cline_free_models(env_cline_key) if env_cline_key else []
+    has_gemini = bool(env_gemini_key and not env_gemini_key.startswith("0x"))
+    default_provider = "cline" if env_cline_key else ("gemini" if has_gemini else "local")
     return {
         "status": "ready",
         "name": "Prince Vegeta Anime Advisor",
         "total_anime": kb["total_anime"],
         "total_episodes": kb["total_episodes"],
         "stats": kb.get("stats", {}),
-        "has_gemini_key": bool(env_gemini_key and not env_gemini_key.startswith("0x")),
+        "has_cline_key": bool(env_cline_key),
+        "has_gemini_key": has_gemini,
+        "default_provider": default_provider,
+        "cline_total_models": int(_CLINE_MODELS_CACHE.get("total") or 0),
+        "cline_free_models_count": len(cline_free),
+        "cline_free_models": [m["id"] for m in cline_free],
     }
 
 
@@ -5239,9 +8548,13 @@ def get_vegeta_full_knowledge():
             if meta.get("mal"):
                 it["mal_id"] = int(meta["mal"])
                 by_mal_id.setdefault(int(meta["mal"]), it)
-            if not it.get("synopsis") and meta.get("ds"):
-                it["synopsis"] = meta["ds"]
-                it["synopsis_lower"] = meta["ds"].lower()
+            if meta.get("ds"):
+                ds_txt = str(meta["ds"]).strip()
+                cur_syn = str(it.get("synopsis") or "").strip()
+                if not cur_syn or len(ds_txt) > len(cur_syn):
+                    it["synopsis"] = ds_txt
+                comb_syn = (cur_syn + " " + ds_txt).strip().lower()
+                it["synopsis_lower"] = comb_syn
             if (not it.get("studios") or it.get("studios") == "Unknown Studio") and meta.get("st"):
                 it["studios"] = ", ".join(meta["st"])
                 it["studios_lower"] = it["studios"].lower()
@@ -5279,6 +8592,150 @@ def get_vegeta_full_knowledge():
     # Sort character_index entries so Main characters and highest-popularity anime rank first
     for ck in char_index:
         char_index[ck].sort(key=lambda x: (1 if x[1] == "M" else 0, x[2].get("popularity") or 0), reverse=True)
+
+    # Enrich with deep MAL/AniList character lore & Japanese Seiyuu index
+    char_lore_by_key: dict = {}
+    seiyuu_index: dict = {}
+    lore_list = []
+    for lore_path in [
+        os.path.join(CURRENT_DIR, "vegeta_char_lore.json.gz"),
+        os.path.join(PARENT_DIR, "vegeta_char_lore.json.gz"),
+        os.path.join(CURRENT_DIR, "api", "vegeta_char_lore.json.gz"),
+        os.path.join(os.getcwd(), "api", "vegeta_char_lore.json.gz"),
+        os.path.join(os.getcwd(), "anime_app", "web", "api", "vegeta_char_lore.json.gz"),
+    ]:
+        if os.path.exists(lore_path):
+            try:
+                import gzip as _gzip
+                with _gzip.open(lore_path, "rb") as _lf:
+                    lore_list = json.loads(_lf.read().decode("utf-8"))
+                break
+            except Exception as _le:
+                print(f"Character lore load error ({lore_path}): {_le}")
+
+    if lore_list:
+        by_norm_title: dict = {}
+        for _it_t in items:
+            for _nt in (_it_t.get("all_titles_norm") or ()):
+                if not _nt or len(_nt) < 2:
+                    continue
+                prev_it = by_norm_title.get(_nt)
+                if prev_it is None or _vg_anime_entry_priority(_it_t) > _vg_anime_entry_priority(prev_it):
+                    by_norm_title[_nt] = _it_t
+
+        for rc in lore_list:
+            cands_it = []
+            if rc.get("al") and int(rc["al"]) in by_al:
+                cands_it.append(by_al[int(rc["al"])])
+            if rc.get("mal") and int(rc["mal"]) in by_mal_id:
+                cands_it.append(by_mal_id[int(rc["mal"])])
+            if rc.get("t"):
+                _t_key = _normalize_str(rc["t"])
+                if _t_key in by_norm_title:
+                    cands_it.append(by_norm_title[_t_key])
+            if not cands_it:
+                continue
+            cands_it.sort(key=_vg_anime_entry_priority, reverse=True)
+            an_it = cands_it[0]
+            rec_obj = dict(rc)
+            rec_obj["item"] = an_it
+            cname = rc.get("n") or ""
+            keys_add = [cname.lower()] + [a.lower() for a in (rc.get("a") or []) if a]
+            for ck in dict.fromkeys(keys_add):
+                ck_clean = re.sub(r"[^a-z0-9\s]", " ", ck).strip()
+                ck_clean = re.sub(r"\s+", " ", ck_clean)
+                if len(ck_clean) >= 3:
+                    char_lore_by_key.setdefault(ck_clean, []).append(rec_obj)
+                    toks_c = ck_clean.split()
+                    if len(toks_c) == 2:
+                        char_lore_by_key.setdefault(f"{toks_c[1]} {toks_c[0]}", []).append(rec_obj)
+                    if rc.get("r") == "M":
+                        for tk in toks_c:
+                            if len(tk) >= 4:
+                                char_lore_by_key.setdefault(tk, []).append(rec_obj)
+            # Feed rich bio + aliases into anime's scene search tokens
+            bio_snip = (rc.get("bio") or "")[:360]
+            extra_txt = " ".join([cname, " ".join(rc.get("a") or []), rc.get("va") or "", bio_snip]).lower().strip()
+            if extra_txt:
+                prev_cl = an_it.get("char_lore_lower") or ""
+                if len(prev_cl) < 2800:
+                    an_it["char_lore_lower"] = (prev_cl + " " + extra_txt).strip()
+            va_raw = (rc.get("va") or "").strip()
+            if va_raw:
+                va_clean = re.sub(r"[^a-z0-9\s]", " ", va_raw.lower()).strip()
+                va_toks = va_clean.split()
+                va_keys = [va_clean]
+                if len(va_toks) == 2:
+                    va_keys.append(f"{va_toks[1]} {va_toks[0]}")
+                for vk in dict.fromkeys(va_keys):
+                    if len(vk) >= 4:
+                        seiyuu_index.setdefault(vk, []).append((va_raw, cname, an_it, int(rc.get("fav") or 0)))
+
+        for k_cl in char_lore_by_key:
+            char_lore_by_key[k_cl].sort(key=lambda x: (1 if x.get("r") == "M" else 0, int(x.get("fav") or 0)), reverse=True)
+        for k_va in seiyuu_index:
+            seiyuu_index[k_va].sort(key=lambda x: x[3], reverse=True)
+
+    kb["char_lore_by_key"] = char_lore_by_key
+    kb["seiyuu_index"] = seiyuu_index
+
+    # Load named episode titles from hianime.db for episode-level scene recognition
+    try:
+        ep_rows = rows(
+            "SELECT anime_id, episode_number, title FROM episodes "
+            "WHERE title IS NOT NULL AND title != '' AND title NOT LIKE 'Episode %'"
+        )
+        for er in ep_rows:
+            aid = er.get("anime_id")
+            ep_num = er.get("episode_number")
+            ep_title = er.get("title")
+            it_obj = by_id.get(int(aid)) if aid is not None else None
+            if it_obj is not None and ep_title:
+                t_clean = str(ep_title).strip()
+                if "ep_titles" not in it_obj:
+                    it_obj["ep_titles"] = []
+                if len(it_obj["ep_titles"]) < 60:
+                    it_obj["ep_titles"].append((int(ep_num or 1), t_clean))
+        for it_obj in items:
+            if it_obj.get("ep_titles"):
+                it_obj["ep_titles_lower"] = " ".join(x[1].lower() for x in it_obj["ep_titles"])
+    except Exception:
+        pass
+
+    # Precompute stemmed plot tokens and IDF weights across all anime
+    try:
+        import math
+        df_counts = {}
+        n_docs = max(len(items), 1)
+        for it_obj in items:
+            blob = " ".join([
+                (it_obj.get("title") or "").lower(),
+                (it_obj.get("title_english") or "").lower(),
+                (it_obj.get("title_romaji") or "").lower(),
+                (it_obj.get("synonyms") or "").lower(),
+                it_obj.get("synopsis_lower") or "",
+                it_obj.get("characters_lower") or "",
+                it_obj.get("char_lore_lower") or "",
+                it_obj.get("tags_lower") or "",
+                it_obj.get("ep_titles_lower") or "",
+            ])
+            raw_toks = set(re.findall(r"[a-z0-9']{3,}", blob))
+            stemmed_set = set()
+            for tok in raw_toks:
+                if len(tok) >= 4 or tok in _VG_SHORT_SCENE_WORDS:
+                    stemmed_set.add(tok)
+                    st = _vg_stem_word(tok)
+                    if len(st) >= 3:
+                        stemmed_set.add(st)
+            it_obj["stemmed_plot_tokens"] = stemmed_set
+            for st in stemmed_set:
+                df_counts[st] = df_counts.get(st, 0) + 1
+        idf_map = {}
+        for tok, df in df_counts.items():
+            idf_map[tok] = round(math.log(1.0 + (n_docs - df + 0.5) / (df + 0.5)), 3)
+        kb["idf"] = idf_map
+    except Exception:
+        kb["idf"] = {}
 
     kb["by_mal_id"] = by_mal_id
     kb["character_index"] = char_index
@@ -5324,8 +8781,22 @@ def _vegeta_line(it, synopsis_len=260):
     syn = (it.get("synopsis") or "").replace("\n", " ").strip()
     if len(syn) > synopsis_len:
         syn = syn[:synopsis_len].rsplit(" ", 1)[0] + "..."
-    servers = "ZokoAnime + Munib Server" if (it.get("on_munib") and not it.get("munib_exclusive")) else (
-        "Munib Server" if it.get("munib_exclusive") else "ZokoAnime")
+    _on_z = not it.get("munib_exclusive")
+    _on_m = it.get("on_munib")
+    _on_h = it.get("on_haseeb")
+    _srv_parts = []
+    if _on_z:
+        _srv_parts.append("ZokoAnime")
+    if _on_m:
+        _srv_parts.append("Munib Server")
+    if _on_h:
+        _srv_parts.append("Haseeb")
+    if not _srv_parts:
+        if it.get("munib_exclusive"):
+            _srv_parts = ["Munib Server"]
+        else:
+            _srv_parts = ["ZokoAnime"]
+    servers = " + ".join(_srv_parts)
     s_note = f", {len(it['seasons'])} seasons in franchise" if len(it.get("seasons") or []) > 1 else ""
     line = (
         f"- [ID {it['anime_id']}] {it.get('title_english') or it.get('title')}"
@@ -5370,29 +8841,68 @@ def _vegeta_retrieve(user_msg, history, kb, image_search_result=None, has_image=
                     f"- Detected Scene: Episode {ep} at {time_str} ({sec}s).\n"
                     f"- Action Directive: Visually verify the attached image actually matches this anime/character. If it is fanart or a different character, trust YOUR Gemini Vision instead and call search_anime!"
                 )
+        elif image_search_result and image_search_result.get("best_char_match"):
+            bcm = image_search_result["best_char_match"]
+            it = bcm.get("matched_item")
+            chars_str = ", ".join(bcm.get("characters_list") or [bcm.get("character") or "Unknown"])
+            tags_str = ", ".join((image_search_result.get("vision_tags") or [])[:8])
+            score_pct = int(float(bcm.get("score") or 0) * 100)
+            if it and add(it):
+                blocks.append(
+                    f"ANIME VISION & CHARACTER SCOUTER REPORT ({score_pct}% CONFIDENCE):\n"
+                    f"- Detected Character(s): {chars_str}\n"
+                    f"- Visual Match: {_vegeta_line(it, 240).lstrip('- ')}\n"
+                    + (f"- Detected Visual Cues: {tags_str}\n" if tags_str else "")
+                    + "- Action Directive: Confirm visually and present the character + anime clearly with its `[Watch on KuroAnime](#anime/ID)` link!"
+                )
         else:
-            hint = ""
-            if image_search_result and image_search_result.get("matched_item"):
-                h_it = image_search_result["matched_item"]
-                h_sim = int(image_search_result.get("similarity", 0) * 100)
-                hint = f" (Weak trace.moe hint {h_sim}%: {h_it.get('title_english') or h_it.get('title')} — DO NOT trust blindly!)"
+            cands = _vg_lens_format_candidates(image_search_result or {}, limit=4)
+            cand_lines = []
+            for idx_lc, lc in enumerate(cands, 1):
+                lc_it = lc["matched_item"]
+                add(lc_it)
+                lc_sc = int(float(lc.get("score") or 0) * 100)
+                lc_ch = lc.get("character") or "Visual similarity"
+                cand_lines.append(f"  {idx_lc}. {lc_ch} in {_vegeta_line(lc_it, 180).lstrip('- ')} (~{lc_sc}% via {lc.get('source') or 'lens'})")
+            vtags = ", ".join((image_search_result or {}).get("vision_tags") or [])
+            vchars = ", ".join(c[0] for c in ((image_search_result or {}).get("vision_characters") or []) if c)
             blocks.append(
-                f"GEMINI VISION IMAGE IDENTIFICATION REQUIRED{hint}:\n"
-                f"- The user attached an image (character portrait, fanart, poster, or cropped frame) and trace.moe could not confirm an exact episode frame.\n"
-                f"- Examine the character's hair, eyes, outfit, uniform, weapons, markings, and art style using YOUR Gemini Vision.\n"
-                f"- Identify the exact character and anime series, then IMMEDIATELY call `search_anime` to look up that anime in KuroAnime's dual-server catalog (ZokoAnime + Munib Server) and give the `[Watch on KuroAnime](#anime/ID)` link!"
+                "GOOGLE-LENS ANIME VISION SCOUTER TELEMETRY:\n"
+                + (f"- Neural Appearance & Scene Tags: {vtags}\n" if vtags else "")
+                + (f"- Detected Character Tags: {vchars}\n" if vchars else "")
+                + ("- Ranked Visual Candidates in Catalog:\n" + "\n".join(cand_lines) + "\n" if cand_lines else "")
+                + "- Action Directive: Reason over the detected visual traits and candidate matches using your anime expertise and `search_catalog` / `get_anime_details`! Present the most accurate character & anime match(es) clearly with clickable `[Watch on KuroAnime](#anime/ID)` links—NEVER reply with a generic 'could not identify / error' fallback!"
             )
 
     # 0. Reverse Plot / Description Identification Match
-    plot_item, plot_title = _find_by_plot_description(msg_low, items)
-    if plot_item and add(plot_item):
+    scene_cands = _vg_identify_scene_candidates(msg_low, items, kb=kb, limit=3)
+    if scene_cands:
+        cand_lines = []
+        for idx_c, (_, c_it, c_ep, _) in enumerate(scene_cands, 1):
+            add(c_it)
+            ep_hint = f" (Matched Episode #{c_ep})" if c_ep and c_ep != 1 else ""
+            cand_lines.append(f"  {idx_c}. {_vegeta_line(c_it, 340).lstrip('- ')}{ep_hint}")
         blocks.append(
-            f"REVERSE PLOT SCOUTING IDENTIFICATION:\n"
-            f"- Identified Anime: {_vegeta_line(plot_item, 320).lstrip('- ')}\n"
-            f"- Action Directive: Verify if this matches the story/background the user described; if another anime fits better from your knowledge, call `search_anime` for that title instead!"
+            "REVERSE PLOT & SCENE SCOUTING IDENTIFICATION (TOP MATCHES):\n"
+            + "\n".join(cand_lines) + "\n"
+            "- Action Directive: Present the #1 match confidently with its clickable `#anime/ID?ep=EP` link, synopsis, and episode match, and mention runner-up matches if relevant!"
         )
 
-    # 0.5. Character Index Match (from MyAnimeList/AniList trained character database)
+    # 0.5. Character Index & Deep Lore Match (from MyAnimeList/AniList trained character database)
+    lore_rag_hits = _vg_find_char_lore_matches(msg_low, kb, limit=3)
+    if lore_rag_hits:
+        lore_lines = []
+        for lr in lore_rag_hits:
+            lit = lr.get("item")
+            if not lit:
+                continue
+            add(lit)
+            va_note = f" | Seiyuu: {lr['va']}" if lr.get("va") else ""
+            bio_s = (lr.get("bio") or "")[:300]
+            lore_lines.append(f"- {lr['n']} ({lit.get('title_english') or lit.get('title')} [ID {lit['anime_id']}]{va_note}): {bio_s}")
+        if lore_lines:
+            blocks.append("TRAINED CHARACTER LORE & SEIYUU DOSSIERS:\n" + "\n".join(lore_lines))
+
     char_idx = kb.get("character_index") or {}
     if char_idx and msg_low:
         q_tokens = re.findall(r"[a-z]{3,}", msg_low)
@@ -5527,12 +9037,18 @@ ACCURACY RULES (very important)
 - Every time you recommend or mention an anime that appears in the facts, add its watch link exactly in this format on the same line: [Watch on KuroAnime](#anime/ID) using the numeric ID shown. No backticks around links. Never make up IDs.
 - Use simple Markdown: short paragraphs, **bold**, "- " bullet lists, and "## Title" headings only for multi-anime lists. No emojis spam, no tables.
 
-YOU ARE AN AGENT WITH TOOLS (very important)
-- Research tools: search_catalog, get_anime_details, find_similar_anime, identify_anime_from_description, get_user_profile. Use them BEFORE stating catalog facts, recommending, comparing, or answering "what should I watch". Chain several calls if needed (e.g. get_user_profile -> find_similar_anime -> search_catalog).
-- Action tools: play_anime, open_anime_page, add_to_my_list, remove_from_my_list, control_player, navigate. When the user asks you to DO something (play, resume, next episode, switch to dub, add/remove from list, open a page, browse a genre, search), CALL the action tool. Never claim you did something without calling the tool. You may call several action tools for compound requests ("add X to my list and play Y").
+YOU ARE AN AGENTIC RESEARCHER WITH A BACKEND BROWSER & TOOLS (very important)
+- Catalog tools: search_catalog, get_anime_details, find_similar_anime, identify_anime_from_description, get_user_profile. Use them BEFORE stating catalog facts, recommending, comparing, or answering "what should I watch". Chain multiple calls if needed.
+- Live Web, YouTube & Instagram Agent Tools:
+  - read_youtube(url): When the user shares a YouTube link (trailer, edit, AMV, short, review), IMMEDIATELY call read_youtube to inspect title, channel, description, chapters, and spoken transcript, then search_catalog to check if that anime is streamable on KuroAnime!
+  - read_instagram(url): When the user shares an Instagram Reel, post, or profile URL, IMMEDIATELY call read_instagram to extract its public caption, hashtags, and mentions, then match any mentioned anime via search_catalog or web_search. If Instagram returns gated=true (private/login wall), say so honestly without guessing.
+  - web_search(query, scope) & browse_url(url): Use web_search (scope='general', 'news', 'wiki', or 'youtube') and follow up with browse_url(url) to visit websites, follow outbound links, verify new season announcements, dates, studios, or read any pasted URL! Use query_anilist_live(query) for real-time airing schedules & upcoming seasons.
+  - Include brief clickable source citations like [YouTube](https://...) or [Anime News Network](https://...) alongside [Watch on KuroAnime](#anime/ID) when citing live external pages.
+- Action tools: play_anime, open_anime_page, add_to_my_list, remove_from_my_list, control_player, navigate. When the user asks you to DO something (play, resume, next episode, switch to dub, add/remove from list, open a page, browse a genre, search), CALL the action tool. Never claim you did something without calling the tool.
+- Batch Library Curation Skill: When the user asks to find/curate multiple shows and put/save/add them into their library or list (e.g. "find 10 romance anime and put them in my library", "add 5 top isekai to my list"), FIRST call search_catalog with the requested genre/filters and limit (up to 30), optionally avoid titles already in the user's My List / Continue Watching, and THEN call add_to_my_list ONCE passing all chosen IDs in anime_ids=[...]. List each added title with its [Watch on KuroAnime](#anime/ID) link!
 - Pronouns like "it", "this one", "the second one" refer to the anime currently on screen or the ones you just mentioned; resolve them to IDs from earlier tool results or watch state.
 - Only use anime IDs that came from tool results, the watch state, or the facts below. If a search returns nothing, say so honestly.
-- After the tools finish, reply briefly in character confirming what you did or found. Do not dump raw tool output.
+- After the tools finish, reply concisely in character confirming what you found or did. Do not dump raw tool output or JSON.
 
 KUROANIME CATALOG FACTS (live)
 - Total unique anime: {s.get('total_unique_anime', kb.get('total_anime'))}
@@ -5557,21 +9073,418 @@ _GEMINI_SAFETY_SETTINGS = [
 ]
 
 
+def _vg_lowercase_json_schema(node):
+    """Convert Gemini uppercase schema types (OBJECT/STRING/...) to standard lowercase JSON Schema."""
+    if isinstance(node, list):
+        return [_vg_lowercase_json_schema(x) for x in node]
+    if isinstance(node, dict):
+        out = {}
+        for k, v in node.items():
+            if k == "type" and isinstance(v, str):
+                out[k] = v.lower()
+            else:
+                out[k] = _vg_lowercase_json_schema(v)
+        return out
+    return node
+
+
+def _vg_openai_tools_from_gemini() -> list:
+    """Build and cache OpenAI-compatible function tool declarations from `_GEMINI_TOOLS_DECLARATIONS`."""
+    global _OPENAI_TOOLS_CACHE
+    if _OPENAI_TOOLS_CACHE is None:
+        _OPENAI_TOOLS_CACHE = [
+            {
+                "type": "function",
+                "function": {
+                    "name": t["name"],
+                    "description": t.get("description", ""),
+                    "parameters": _vg_lowercase_json_schema(t.get("parameters") or {"type": "object", "properties": {}}),
+                },
+            }
+            for t in _GEMINI_TOOLS_DECLARATIONS
+        ]
+    return _OPENAI_TOOLS_CACHE
+
+
+def _vg_parse_xml_tool_calls(text: str) -> tuple[list, str]:
+    """Parse Hermes/LFM <tool_call><function=...> XML blocks into structured OpenAI tool_calls."""
+    raw = str(text or "")
+    if "<tool_call" not in raw and "<function=" not in raw:
+        return [], raw
+    parsed_calls = []
+    idx = 0
+    for m_fn in re.finditer(r"<function=([A-Za-z0-9_]+)>\s*(.*?)\s*</function>", raw, re.S):
+        fname = m_fn.group(1).strip()
+        body = m_fn.group(2)
+        args = {}
+        for m_p in re.finditer(r"<parameter=([A-Za-z0-9_]+)>\s*(.*?)\s*</parameter>", body, re.S):
+            k = m_p.group(1).strip()
+            v = m_p.group(2).strip()
+            if v.isdigit():
+                args[k] = int(v)
+            elif v.startswith("[") or v.startswith("{"):
+                try:
+                    args[k] = json.loads(v)
+                except Exception:
+                    args[k] = v
+            else:
+                args[k] = v
+        parsed_calls.append({
+            "id": f"xmlcall_{idx}",
+            "type": "function",
+            "function": {"name": fname, "arguments": json.dumps(args, ensure_ascii=False)},
+        })
+        idx += 1
+    cleaned = re.sub(r"<tool_call>.*?</tool_call>", "", raw, flags=re.S)
+    cleaned = re.sub(r"<function=.*?</function>", "", cleaned, flags=re.S)
+    cleaned = re.sub(r"</?tool_call>", "", cleaned).strip()
+    return parsed_calls, cleaned
+
+
+def _vg_extract_cline_choice(resp_json: dict) -> tuple[dict, list, str]:
+    """Extract (message_dict, tool_calls, content_text) from Cline/OpenAI chat completion payloads."""
+    choices = resp_json.get("choices") or (resp_json.get("data") or {}).get("choices") or []
+    if not choices or not isinstance(choices[0], dict):
+        return {}, [], ""
+    msg = choices[0].get("message") or {}
+    if not isinstance(msg, dict):
+        return {}, [], ""
+    raw_content = msg.get("content")
+    if isinstance(raw_content, list):
+        text_out = "".join(
+            str(part.get("text") or "")
+            for part in raw_content
+            if isinstance(part, dict)
+        ).strip()
+    else:
+        text_out = str(raw_content or "").strip()
+    tool_calls = msg.get("tool_calls") or []
+    if not isinstance(tool_calls, list):
+        tool_calls = []
+    if not tool_calls and text_out:
+        xml_calls, clean_txt = _vg_parse_xml_tool_calls(text_out)
+        if xml_calls:
+            tool_calls = xml_calls
+            text_out = clean_txt
+    return msg, tool_calls, text_out
+
+
+def _vg_finalize_ai_result(
+    final_reply: str,
+    collected_actions: list,
+    kb: dict,
+    image_result: Optional[dict],
+    provider: str,
+    model: str,
+    user_msg: str = "",
+    user_context: Optional[dict] = None,
+) -> dict:
+    """Normalize <!--ACTION:...-->, strip raw tool noise, validate actions, and build response."""
+    reply_clean = str(final_reply or "").strip()
+    reply_clean = re.sub(r"<tool_call>.*?</tool_call>", "", reply_clean, flags=re.S)
+    reply_clean = re.sub(r"</?tool_call>", "", reply_clean).strip()
+    reply_clean = re.sub(
+        r'^\s*\{"(?:command|name|tool)"\s*:\s*"[^"]+"[^\n]*\}\s*\n*',
+        "",
+        reply_clean,
+    ).strip()
+    reply_clean = re.sub(
+        r"https?://(?:www\.)?kuroanime\.[a-z]+/(?:#?(?:anime|watch)/)(\d+)",
+        r"#anime/\1",
+        reply_clean,
+        flags=re.I,
+    )
+    actions = list(collected_actions or [])
+    m = re.search(r"<!--ACTION:(.*?)-->", reply_clean)
+    if m:
+        try:
+            act = json.loads(m.group(1).strip())
+            if isinstance(act, dict):
+                actions.append(act)
+            reply_clean = re.sub(r"<!--ACTION:.*?-->", "", reply_clean).strip()
+        except Exception:
+            pass
+
+    if not actions and image_result and image_result.get("matched_item") and image_result.get("confident"):
+        it = image_result["matched_item"]
+        actions.append({
+            "type": "play",
+            "anime_id": it["anime_id"],
+            "episode": image_result.get("episode") or 1,
+            "time": int(image_result.get("from_seconds") or 0),
+            "title": _vg_title(it),
+        })
+
+    # Safety net: if user requested adding/putting anime to library/list and LLM wrote #anime/ID links without invoking add_to_my_list
+    wants_list_add = bool(user_msg and re.search(
+        r"\b(?:add|ad|put|save|bookmark)\b.{0,80}\b(?:list|library|libary|watchlist|collection)\b|\b(?:into|in|to|on)\s+(?:my\s+|ad\s+)?(?:list|library|libary|watchlist|collection)\b",
+        user_msg,
+        re.I,
+    ))
+    has_list_add = any(a.get("type") in ("add_to_list", "add_many_to_list") for a in actions if isinstance(a, dict))
+    if not has_list_add and wants_list_add:
+        cited = []
+        seen_c = set()
+        for raw_cid in re.findall(r"#anime/(\d+)", reply_clean):
+            cid_i = int(raw_cid)
+            if cid_i not in seen_c and cid_i in kb.get("by_id", {}):
+                seen_c.add(cid_i)
+                cited.append(cid_i)
+        if len(cited) == 1:
+            actions.append({"type": "add_to_list", "anime_id": cited[0]})
+        elif len(cited) > 1:
+            actions.append({"type": "add_many_to_list", "items": [{"anime_id": x} for x in cited]})
+
+    valid_actions = _vg_validate_actions(actions, kb)
+    has_valid_list_add = any(a.get("type") in ("add_to_list", "add_many_to_list") for a in valid_actions)
+
+    # Check if a batch-library request still produced 0 valid list additions (or 0 fresh unsaved items)
+    if _vg_is_batch_list_request(user_msg):
+        saved_ids = set()
+        for row in ((user_context or {}).get("my_list") or []):
+            try:
+                saved_ids.add(int(row.get("anime_id")))
+            except Exception:
+                pass
+        queued_ids = []
+        for va in valid_actions:
+            if va.get("type") == "add_many_to_list":
+                queued_ids.extend(int(it["anime_id"]) for it in (va.get("items") or []) if it.get("anime_id"))
+            elif va.get("type") == "add_to_list" and va.get("anime_id"):
+                queued_ids.append(int(va["anime_id"]))
+        fresh_count = sum(1 for qid in dict.fromkeys(queued_ids) if qid not in saved_ids)
+        wanted_m = _vg_parse_filters(user_msg.lower()).get("limit")
+        under_requested = bool(wanted_m and fresh_count < int(wanted_m))
+        if not has_valid_list_add or (saved_ids and fresh_count == 0) or under_requested:
+            det_res = _vg_deterministic_batch_add(user_msg, kb, user_context or {})
+            if det_res:
+                return det_res
+
+    return {
+        "ok": True,
+        "reply": reply_clean,
+        "action": valid_actions[0] if valid_actions else None,
+        "actions": valid_actions,
+        "used_gemini": provider == "gemini",
+        "used_cline": provider == "cline",
+        "provider": provider,
+        "model": model,
+    }
+
+
+def _vg_build_cline_messages(
+    system_instruction: str,
+    history: list,
+    prompt_txt: str,
+    image_uri: str = "",
+) -> list:
+    """Build OpenAI/Cline `messages` array with optional multimodal `image_url` block."""
+    msgs = [{"role": "system", "content": system_instruction}]
+    for h in history:
+        role = "assistant" if h.get("role") == "model" else "user"
+        txt = str(h.get("text") or "").strip()
+        if not txt:
+            continue
+        if len(msgs) > 1 and msgs[-1]["role"] == role and isinstance(msgs[-1].get("content"), str):
+            msgs[-1]["content"] += "\n" + txt
+        else:
+            msgs.append({"role": role, "content": txt})
+
+    if image_uri:
+        user_content = [
+            {"type": "text", "text": prompt_txt},
+            {"type": "image_url", "image_url": {"url": image_uri}},
+        ]
+        msgs.append({"role": "user", "content": user_content})
+    elif len(msgs) > 1 and msgs[-1]["role"] == "user" and isinstance(msgs[-1].get("content"), str):
+        msgs[-1]["content"] += "\n" + prompt_txt
+    else:
+        msgs.append({"role": "user", "content": prompt_txt})
+    return msgs
+
+
+def _vg_call_cline_chat(
+    api_key: str,
+    system_instruction: str,
+    history: list,
+    user_msg: str,
+    kb: dict,
+    user_context: dict,
+    image_data: str = "",
+    image_result: Optional[dict] = None,
+) -> tuple[str, list, str]:
+    """Call Cline dynamically discovered `:free` models with OpenAI tool calling and automatic failover."""
+    free_models = _vg_fetch_cline_free_models(api_key)
+    if not free_models:
+        return "", [], ""
+
+    now = _time.time()
+    has_scouter_match = bool(image_result and (image_result.get("matched_item") or image_result.get("best_char_match")))
+    prompt_txt = user_msg or "Identify which anime and character this image is from, Prince Vegeta!"
+
+    image_uri = ""
+    if image_data:
+        if image_data.startswith("data:"):
+            image_uri = image_data
+        else:
+            image_uri = f"data:image/jpeg;base64,{image_data}"
+
+    healthy = []
+    for entry in free_models:
+        bad_info = _CLINE_BAD_MODELS.get(entry["id"])
+        if bad_info and float(bad_info[0]) > now:
+            continue
+        healthy.append(entry)
+
+    if not healthy:
+        # Retry rate-limited entries before giving up completely
+        healthy = [e for e in free_models if (_CLINE_BAD_MODELS.get(e["id"]) or (0, ""))[1] != "http_402"]
+
+    if image_data:
+        vl_first = [m for m in healthy if m.get("supports_images")]
+        text_fallback = [m for m in healthy if not m.get("supports_images")]
+        candidates = vl_first[:2] + text_fallback[:3]
+    else:
+        candidates = healthy[:4]
+
+    openai_tools = _vg_openai_tools_from_gemini()
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    started_at = _time.time()
+
+    for cand in candidates:
+        if (_time.time() - started_at) > 36.0:
+            break
+        model_id = cand["id"]
+        send_image = bool(image_uri and cand.get("supports_images"))
+
+        working_messages = _vg_build_cline_messages(
+            system_instruction, history, prompt_txt, image_uri=image_uri if send_image else ""
+        )
+        use_tools = bool(cand.get("supports_tools", True))
+        collected_actions = []
+        final_reply = ""
+        last_tool_text = ""
+        retry_no_image_used = False
+
+        # Allow up to 4 tool-execution rounds + 1 guaranteed synthesis round (no tools)
+        for _round in range(5):
+            if (_time.time() - started_at) > 42.0 and _round > 0:
+                break
+            is_synthesis_turn = (_round == 4)
+            payload = {
+                "model": model_id,
+                "messages": working_messages,
+                "temperature": 0.85,
+                "top_p": 0.95,
+                "max_tokens": 2200,
+            }
+            if use_tools and not is_synthesis_turn:
+                payload["tools"] = openai_tools
+                payload["tool_choice"] = "auto"
+
+            try:
+                res = _STREAM_SESSION.post(
+                    f"{_CLINE_API_BASE}/chat/completions",
+                    json=payload,
+                    headers=headers,
+                    timeout=24,
+                )
+            except Exception as net_err:
+                print(f"Cline request error ({model_id}): {net_err}")
+                break
+
+            if res.status_code in (402, 404):
+                _CLINE_BAD_MODELS[model_id] = (_time.time() + _CLINE_BAD_MODEL_TTL_SEC, f"http_{res.status_code}")
+                print(f"Cline HTTP {res.status_code} ({model_id}): {res.text[:160]}")
+                break
+
+            if res.status_code == 429 or (res.status_code == 500 and ("429" in res.text[:240] or "rate limit" in res.text[:240].lower())):
+                _CLINE_BAD_MODELS[model_id] = (_time.time() + 60.0, "rate_limit")
+                print(f"Cline rate-limited ({model_id}): HTTP {res.status_code}")
+                break
+
+            if res.status_code != 200:
+                err_low = res.text[:260].lower()
+                if send_image and not retry_no_image_used:
+                    cand["supports_images"] = False
+                    retry_no_image_used = True
+                    send_image = False
+                    working_messages = _vg_build_cline_messages(system_instruction, history, prompt_txt, image_uri="")
+                    continue
+                if use_tools and ("tool" in err_low or "function" in err_low):
+                    use_tools = False
+                    continue
+                print(f"Cline HTTP {res.status_code} ({model_id}): {res.text[:200]}")
+                break
+
+            try:
+                resp_json = res.json()
+            except Exception:
+                break
+
+            msg, tool_calls, content_txt = _vg_extract_cline_choice(resp_json)
+            if not tool_calls or is_synthesis_turn:
+                if content_txt:
+                    final_reply = content_txt
+                break
+            if content_txt:
+                last_tool_text = content_txt
+
+            assistant_msg = {
+                "role": "assistant",
+                "content": msg.get("content") if msg.get("content") is not None else "",
+                "tool_calls": tool_calls,
+            }
+            working_messages.append(assistant_msg)
+
+            for idx, tc in enumerate(tool_calls):
+                fn = tc.get("function") or {}
+                fname = str(fn.get("name") or "").strip()
+                raw_args = fn.get("arguments") or "{}"
+                if isinstance(raw_args, dict):
+                    fargs = raw_args
+                else:
+                    try:
+                        fargs = json.loads(raw_args)
+                    except Exception:
+                        fargs = {}
+                fres = _vg_execute_tool(fname, fargs, kb, user_context)
+                if fres.get("action_queued"):
+                    collected_actions.append(fres)
+                working_messages.append({
+                    "role": "tool",
+                    "tool_call_id": str(tc.get("id") or f"call_{_round}_{idx}"),
+                    "name": fname,
+                    "content": json.dumps(fres, ensure_ascii=False),
+                })
+
+            if _round == 3:
+                working_messages.append({
+                    "role": "user",
+                    "content": "Give your final concise answer now in Prince Vegeta's voice using the verified tool results above.",
+                })
+
+        if not final_reply and last_tool_text:
+            final_reply = last_tool_text
+
+        if final_reply:
+            return final_reply, collected_actions, model_id
+
+    return "", [], ""
+
+
 @router.post("/ai/chat")
 async def ai_chat(req: Request):
-    """Prince Vegeta AI Advisor: Gemini grounded in the full KuroAnime catalog (both servers) with conversation memory, reverse image search, and agentic auto-play."""
+    """Prince Vegeta AI Advisor: Cline free models / Gemini grounded in KuroAnime + MAL/AniList Vision & Lore."""
     try:
         body = await req.json()
     except Exception:
         body = {}
 
-    try:
-        from dotenv import load_dotenv
-        for _env_file in [".env.local", ".env", "anime_app/web/.env.local", "anime_app/web/.env"]:
-            if os.path.exists(_env_file):
-                load_dotenv(_env_file, override=True)
-    except Exception:
-        pass
+    _vg_load_local_env()
 
     user_msg = (body.get("message") or "").strip()[:2000]
     image_data = (body.get("image") or "").strip()
@@ -5589,9 +9502,10 @@ async def ai_chat(req: Request):
             if text:
                 history.append({"role": role, "text": text})
 
+    cline_key = _vg_get_cline_api_key(body)
     env_gemini_key = (os.environ.get("GEMINI_API_KEY") or os.environ.get("VITE_GEMINI_API_KEY") or "").strip()
     client_key = (body.get("apiKey") or "").strip()
-    api_key = env_gemini_key or client_key
+    api_key = client_key or env_gemini_key
 
     kb = get_vegeta_full_knowledge()
     user_context = body.get("context") or {}
@@ -5612,155 +9526,189 @@ async def ai_chat(req: Request):
                 "reply": reply_text,
                 "action": valid_actions[0] if valid_actions else None,
                 "actions": valid_actions,
-                "used_gemini": False
+                "used_gemini": False,
+                "used_cline": False,
             }
 
-    if api_key and not api_key.startswith("0x"):
+    # Build grounded prompt context once when any LLM provider (Cline default or Gemini) is active
+    has_gemini = bool(api_key and not api_key.startswith("0x"))
+    if cline_key or has_gemini:
         context = _vegeta_retrieve(user_msg, history, kb, image_search_result=image_result, has_image=bool(image_data))
+        if not image_data and user_msg:
+            url_ctx = _vg_auto_browse_prompt_urls(user_msg, kb)
+            if url_ctx:
+                context = context + "\n" + url_ctx
         system_instruction = _vegeta_system_prompt(kb, context, user_context)
 
-        contents = []
-        for h in history:
-            if contents and contents[-1]["role"] == h["role"]:
-                contents[-1]["parts"][0]["text"] += "\n" + h["text"]
-            else:
-                contents.append({"role": h["role"], "parts": [{"text": h["text"]}]})
-        if contents and contents[0]["role"] == "model":
-            contents.insert(0, {"role": "user", "parts": [{"text": "Hey Vegeta"}]})
-
-        user_parts = []
-        if image_data:
-            clean_b64 = image_data
-            mime_type = "image/jpeg"
-            if "," in clean_b64:
-                header, clean_b64 = clean_b64.split(",", 1)
-                if "png" in header.lower():
-                    mime_type = "image/png"
-                elif "webp" in header.lower():
-                    mime_type = "image/webp"
-            user_parts.append({
-                "inlineData": {
-                    "mimeType": mime_type,
-                    "data": clean_b64
-                }
-            })
-        prompt_txt = user_msg or "Identify which anime and character this image is from, Prince Vegeta!"
-        user_parts.append({"text": prompt_txt})
-
-        if contents and contents[-1]["role"] == "user":
-            contents[-1]["parts"].extend(user_parts)
-        else:
-            contents.append({"role": "user", "parts": user_parts})
-
-        for model in ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash", "gemini-flash-latest"]:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+        # Default LLM Provider: Cline API dynamically fetching `:free` models
+        if cline_key and not client_key:
             try:
-                collected_actions = []
-                working_contents = list(contents)
-                final_reply = ""
-                gen_cfg = {
-                    "temperature": 0.85,
-                    "topP": 0.95,
-                    "maxOutputTokens": 1400,
-                }
-                if "2.5" in model:
-                    gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
-                
-                # Multi-turn tool execution loop (max 3 rounds)
-                for _round in range(3):
-                    cur_payload = {
-                        "contents": working_contents,
-                        "systemInstruction": {"parts": [{"text": system_instruction}]},
-                        "tools": [{"functionDeclarations": _GEMINI_TOOLS_DECLARATIONS}],
-                        "safetySettings": _GEMINI_SAFETY_SETTINGS,
-                        "generationConfig": gen_cfg,
-                    }
-                    res = _STREAM_SESSION.post(url, json=cur_payload, headers={"Content-Type": "application/json"}, timeout=18)
-                    if res.status_code != 200:
-                        print(f"Gemini HTTP {res.status_code} ({model}): {res.text[:200]}")
-                        break
-                    data = res.json()
-                    cands = data.get("candidates") or []
-                    if not cands:
-                        break
-                    candidate_content = cands[0].get("content") or {}
-                    parts = candidate_content.get("parts") or []
-                    
-                    fn_calls = [p.get("functionCall") for p in parts if p.get("functionCall")]
-                    text_parts = [p.get("text", "") for p in parts if p.get("text")]
-                    
-                    if text_parts:
-                        final_reply += "".join(text_parts).strip()
-                    
-                    if not fn_calls:
-                        break
-                    
-                    # Execute tool calls
-                    response_parts = []
-                    for fc in fn_calls:
-                        fname = fc.get("name")
-                        fargs = fc.get("args") or {}
-                        fres = _vg_execute_tool(fname, fargs, kb, user_context)
-                        if fres.get("action_queued"):
-                            collected_actions.append(fres)
-                        response_parts.append({
-                            "functionResponse": {
-                                "name": fname,
-                                "response": {"name": fname, "content": fres}
-                            }
-                        })
-                    
-                    working_contents.append({"role": "model", "parts": parts})
-                    working_contents.append({"role": "user", "parts": response_parts})
-                
-                if final_reply:
-                    # Also parse any <!--ACTION:(.*?)--> in text
-                    m = re.search(r"<!--ACTION:(.*?)-->", final_reply)
-                    if m:
-                        try:
-                            act = json.loads(m.group(1).strip())
-                            if isinstance(act, dict):
-                                collected_actions.append(act)
-                            final_reply = re.sub(r"<!--ACTION:.*?-->", "", final_reply).strip()
-                        except Exception:
-                            pass
-                    
-                    if not collected_actions:
-                        if image_result and image_result.get("matched_item") and image_result.get("confident"):
-                            it = image_result["matched_item"]
-                            collected_actions.append({
-                                "type": "play",
-                                "anime_id": it["anime_id"],
-                                "episode": image_result.get("episode") or 1,
-                                "time": int(image_result.get("from_seconds") or 0),
-                                "title": _vg_title(it),
-                            })
-                    
-                    valid_actions = _vg_validate_actions(collected_actions, kb)
-                    return {
-                        "ok": True,
-                        "reply": final_reply,
-                        "action": valid_actions[0] if valid_actions else None,
-                        "actions": valid_actions,
-                        "used_gemini": True,
-                        "model": model
-                    }
-            except Exception as gemini_err:
-                print(f"Gemini API error ({model}): {gemini_err}")
-                continue
+                cline_reply, cline_actions, cline_model = _vg_call_cline_chat(
+                    cline_key,
+                    system_instruction,
+                    history,
+                    user_msg,
+                    kb,
+                    user_context,
+                    image_data=image_data,
+                    image_result=image_result,
+                )
+                if cline_reply:
+                    return _vg_finalize_ai_result(
+                        cline_reply, cline_actions, kb, image_result, provider="cline", model=cline_model, user_msg=user_msg, user_context=user_context
+                    )
+            except Exception as cline_err:
+                print(f"Cline chat error: {cline_err}")
 
-    # If image was uploaded and Gemini Vision was unavailable/failed and neither trace.moe nor MAL character matcher locked on
-    if image_data and not (image_result and (image_result.get("matched_item") or image_result.get("best_char_match"))):
+        if has_gemini:
+            contents = []
+            for h in history:
+                if contents and contents[-1]["role"] == h["role"]:
+                    contents[-1]["parts"][0]["text"] += "\n" + h["text"]
+                else:
+                    contents.append({"role": h["role"], "parts": [{"text": h["text"]}]})
+            if contents and contents[0]["role"] == "model":
+                contents.insert(0, {"role": "user", "parts": [{"text": "Hey Vegeta"}]})
+
+            user_parts = []
+            if image_data:
+                clean_b64 = image_data
+                mime_type = "image/jpeg"
+                if "," in clean_b64:
+                    header, clean_b64 = clean_b64.split(",", 1)
+                    if "png" in header.lower():
+                        mime_type = "image/png"
+                    elif "webp" in header.lower():
+                        mime_type = "image/webp"
+                user_parts.append({
+                    "inlineData": {
+                        "mimeType": mime_type,
+                        "data": clean_b64
+                    }
+                })
+            prompt_txt = user_msg or "Identify which anime and character this image is from, Prince Vegeta!"
+            user_parts.append({"text": prompt_txt})
+
+            if contents and contents[-1]["role"] == "user":
+                contents[-1]["parts"].extend(user_parts)
+            else:
+                contents.append({"role": "user", "parts": user_parts})
+
+            for model in ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash", "gemini-flash-latest"]:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+                try:
+                    collected_actions = []
+                    working_contents = list(contents)
+                    final_reply = ""
+                    gen_cfg = {
+                        "temperature": 0.85,
+                        "topP": 0.95,
+                        "maxOutputTokens": 1400,
+                    }
+                    if "2.5" in model:
+                        gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+
+                    # Multi-turn tool execution loop (max 5 rounds)
+                    for _round in range(5):
+                        cur_payload = {
+                            "contents": working_contents,
+                            "systemInstruction": {"parts": [{"text": system_instruction}]},
+                            "tools": [{"functionDeclarations": _GEMINI_TOOLS_DECLARATIONS}],
+                            "safetySettings": _GEMINI_SAFETY_SETTINGS,
+                            "generationConfig": gen_cfg,
+                        }
+                        res = _STREAM_SESSION.post(url, json=cur_payload, headers={"Content-Type": "application/json"}, timeout=18)
+                        if res.status_code != 200:
+                            print(f"Gemini HTTP {res.status_code} ({model}): {res.text[:200]}")
+                            break
+                        data = res.json()
+                        cands = data.get("candidates") or []
+                        if not cands:
+                            break
+                        candidate_content = cands[0].get("content") or {}
+                        parts = candidate_content.get("parts") or []
+
+                        fn_calls = [p.get("functionCall") for p in parts if p.get("functionCall")]
+                        text_parts = [p.get("text", "") for p in parts if p.get("text")]
+
+                        if text_parts:
+                            final_reply += "".join(text_parts).strip()
+
+                        if not fn_calls:
+                            break
+
+                        # Execute tool calls
+                        response_parts = []
+                        for fc in fn_calls:
+                            fname = fc.get("name")
+                            fargs = fc.get("args") or {}
+                            fres = _vg_execute_tool(fname, fargs, kb, user_context)
+                            if fres.get("action_queued"):
+                                collected_actions.append(fres)
+                            response_parts.append({
+                                "functionResponse": {
+                                    "name": fname,
+                                    "response": {"name": fname, "content": fres}
+                                }
+                            })
+
+                        working_contents.append({"role": "model", "parts": parts})
+                        working_contents.append({"role": "user", "parts": response_parts})
+
+                    if final_reply:
+                        return _vg_finalize_ai_result(
+                            final_reply, collected_actions, kb, image_result, provider="gemini", model=model, user_msg=user_msg, user_context=user_context
+                        )
+                except Exception as gemini_err:
+                    print(f"Gemini API error ({model}): {gemini_err}")
+                    continue
+
+    # If image was uploaded and external LLMs were unavailable, return Google-Lens visual analysis (never a static dead-end)
+    if image_data and not (image_result and image_result.get("matched_item") and image_result.get("confident")):
+        lens_reply, lens_act = _vg_lens_response_from_result(image_result, kb)
+        lens_valid = _vg_validate_actions([lens_act], kb) if lens_act else []
         return {
             "ok": True,
-            "reply": (
-                "Tch! My offline scouter only locks onto exact 16:9 anime episode frames or direct MyAnimeList character portraits — it cannot identify heavily cropped scenes, screenshots-with-UI, or fanart without **Gemini Vision**!\n\n"
-                "Configure `GEMINI_API_KEY` on the server (or send a clean full 16:9 episode screenshot / character portrait) and I will identify the character and anime with 100% precision."
-            ),
-            "action": None,
-            "actions": [],
+            "reply": lens_reply,
+            "action": lens_valid[0] if lens_valid else None,
+            "actions": lens_valid,
             "used_gemini": False,
+            "used_cline": False,
         }
+
+    # Offline URL Lite-Browser Fallback (if Cline & Gemini were both unavailable)
+    if not image_data:
+        url_m = re.search(r"https?://[^\s<>\"')]+", user_msg, re.I)
+        if url_m:
+            fetched = _vg_tool_browse_url(url_m.group(0))
+            if fetched.get("ok"):
+                head_txt = fetched.get("title") or fetched.get("author") or fetched.get("url")
+                body_snip = (fetched.get("caption") or fetched.get("description") or fetched.get("content") or "")[:450]
+                matched = _vg_search(kb["items"], query=head_txt, limit=2) if head_txt else []
+                watch_ln = f"\n\nFound on KuroAnime: **{_vg_title(matched[0])}** [Watch on KuroAnime](#anime/{matched[0]['anime_id']})" if matched else ""
+                return {
+                    "ok": True,
+                    "reply": f"Hmph. My scouter locked onto **{head_txt}** from [Source]({fetched.get('url', url_m.group(0))}).\n\n{body_snip}{watch_ln}",
+                    "action": None,
+                    "actions": [],
+                    "used_gemini": False,
+                    "used_cline": False,
+                }
+            elif fetched.get("gated"):
+                return {
+                    "ok": True,
+                    "reply": f"Tch! That link is locked behind an Instagram login wall, warrior — {fetched.get('error')}",
+                    "action": None,
+                    "actions": [],
+                    "used_gemini": False,
+                    "used_cline": False,
+                }
+
+    # 1.9. Deterministic Batch Library Curation fallback (runs cleanly when LLM providers are busy/offline)
+    if not image_data and _vg_is_batch_list_request(user_msg):
+        batch_res = _vg_deterministic_batch_add(user_msg, kb, user_context)
+        if batch_res:
+            return batch_res
 
     # 2. Smart Reasoning Engine (comparisons, similar anime, decade/format filters, personal taste)
     if not image_data:
@@ -5790,6 +9738,392 @@ async def ai_chat(req: Request):
         "actions": actions,
         "used_gemini": False
     }
+
+
+# ─── Prince Vegeta Real Voice Cloning & Neural TTS Engine ────────────
+_VEGETA_TTS_CACHE: dict[str, tuple[bytes, str, str]] = {}
+_HF_ZEROGPU_BACKOFF_UNTIL: float = 0.0
+_HF_UPLOAD_PATH_CACHE: dict[str, str] = {}
+
+
+def _vg_tts_clean_text(raw: str) -> str:
+    txt = str(raw or "").strip()
+    if not txt:
+        return ""
+    txt = re.sub(r"\[([^\]]+)\]\([^\)]+\)", "", txt)
+    txt = re.sub(r"https?://\S+", "", txt)
+    txt = re.sub(r"^#{1,6}\s+", "", txt, flags=re.M)
+    txt = re.sub(r"[*_`~>#]", "", txt)
+    txt = re.sub(r"[\U00010000-\U0010ffff]", "", txt)
+    txt = re.sub(r"\bSaiyans?\b", lambda m: "Say-yans" if m.group(0).endswith("s") else "Say-yan", txt, flags=re.I)
+    txt = re.sub(r"\bKakarot\b", "Kacka-rot", txt, flags=re.I)
+    txt = re.sub(r"\bsh[oō]u?nen\b", "show-nen", txt, flags=re.I)
+    txt = re.sub(r"\s+", " ", txt).strip()
+    if len(txt) > 340:
+        sents = re.findall(r"[^.!?]+[.!?]*", txt)
+        acc = ""
+        for s in sents:
+            if len(acc) + len(s) <= 320:
+                acc += s
+            else:
+                break
+        txt = (acc or txt[:320]).strip()
+    return txt
+
+
+def _vg_pcm_to_wav(pcm_bytes: bytes, sample_rate: int = 24000) -> bytes:
+    import io
+    import wave
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm_bytes)
+    return buf.getvalue()
+
+
+def _vg_find_ref_audio() -> Optional[bytes]:
+    for cand in [
+        os.path.join(CURRENT_DIR, "vegeta_voice_ref.mp3"),
+        os.path.join(PARENT_DIR, "api", "vegeta_voice_ref.mp3"),
+        os.path.join(os.getcwd(), "api", "vegeta_voice_ref.mp3"),
+        os.path.join(os.getcwd(), "anime_app", "web", "public", "audio", "vegeta", "snapped.mp3"),
+    ]:
+        if os.path.exists(cand):
+            try:
+                with open(cand, "rb") as rf:
+                    data = rf.read()
+                if len(data) > 2000:
+                    return data
+            except Exception:
+                pass
+    return None
+
+
+def _vg_tts_chatterbox(text: str, hf_token: str = "") -> Optional[tuple[bytes, str]]:
+    """Zero-shot Vegeta clone via HuggingFace Chatterbox Spaces using Christopher Sabat ref."""
+    global _HF_ZEROGPU_BACKOFF_UNTIL
+    now = _time.time()
+    if not hf_token and now < _HF_ZEROGPU_BACKOFF_UNTIL:
+        return None
+    if len(text) > 250:
+        return None
+    ref_bytes = _vg_find_ref_audio()
+    if not ref_bytes:
+        return None
+
+    headers = {"Authorization": f"Bearer {hf_token}"} if hf_token else {}
+    spaces = [
+        ("https://resembleai-chatterbox-turbo-demo.hf.space", "/generate", lambda up: [
+            text, {"path": up, "meta": {"_type": "gradio.FileData"}},
+            0.78, 0, 0.0, 0.95, 1000, 1.2, True,
+        ]),
+    ]
+    if hf_token:
+        spaces.append(
+            ("https://resembleai-chatterbox.hf.space", "/generate_tts_audio", lambda up: [
+                text, {"path": up, "meta": {"_type": "gradio.FileData"}},
+                0.65, 0.78, 0, 0.45, True,
+            ])
+        )
+    for host, ep, build_payload in spaces:
+        try:
+            up_path = _HF_UPLOAD_PATH_CACHE.get(host)
+            if not up_path:
+                ur = _STREAM_SESSION.post(
+                    f"{host}/gradio_api/upload",
+                    files={"files": ("vegeta_ref.mp3", ref_bytes, "audio/mpeg")},
+                    headers=headers,
+                    timeout=6,
+                )
+                if ur.status_code in (401, 429, 503):
+                    _HF_ZEROGPU_BACKOFF_UNTIL = now + 600
+                    return None
+                if ur.ok and isinstance(ur.json(), list) and ur.json():
+                    up_path = ur.json()[0]
+                    _HF_UPLOAD_PATH_CACHE[host] = up_path
+            if not up_path:
+                continue
+
+            cr = _STREAM_SESSION.post(
+                f"{host}/gradio_api/call{ep}",
+                json={"data": build_payload(up_path)},
+                headers=headers,
+                timeout=6,
+            )
+            if cr.status_code in (429, 503):
+                _HF_ZEROGPU_BACKOFF_UNTIL = now + 600
+                return None
+            if not cr.ok:
+                continue
+            eid = (cr.json() or {}).get("event_id")
+            if not eid:
+                continue
+
+            sr = _STREAM_SESSION.get(
+                f"{host}/gradio_api/call{ep}/{eid}",
+                headers=headers,
+                stream=True,
+                timeout=8.5,
+            )
+            for line in sr.iter_lines(decode_unicode=True):
+                if not line:
+                    continue
+                if "zerogpu quota exceeded" in line.lower():
+                    _HF_ZEROGPU_BACKOFF_UNTIL = _time.time() + 600
+                    return None
+                if line.startswith("data:"):
+                    arr = json.loads(line[5:].strip() or "[]")
+                    if isinstance(arr, list) and arr and isinstance(arr[0], dict):
+                        out_url = arr[0].get("url") or (
+                            f"{host}/gradio_api/file={arr[0]['path']}" if arr[0].get("path") else None
+                        )
+                        if out_url:
+                            wr = _STREAM_SESSION.get(out_url, headers=headers, timeout=8)
+                            if wr.ok and len(wr.content) > 1000:
+                                ctype = "audio/mpeg" if out_url.endswith(".mp3") else "audio/wav"
+                                return wr.content, ctype
+        except Exception:
+            continue
+    return None
+
+
+def _vg_tts_gemini(text: str, api_key: str) -> Optional[tuple[bytes, str]]:
+    """Dramatic proud male voice synthesis via Gemini 2.5 Flash Preview TTS (Algenib/Fenrir)."""
+    if not api_key or api_key.startswith("0x"):
+        return None
+    prompt_txt = (
+        "Read the following line aloud in the sharp, proud, gravelly, commanding male baritone of a Saiyan warrior prince "
+        "(low resonant chest voice, crisp intensity, scornful superiority — do NOT add extra words): "
+        f"{text}"
+    )
+    for voice_name in ("Algenib", "Fenrir"):
+        try:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key={api_key}"
+            payload = {
+                "contents": [{"parts": [{"text": prompt_txt}]}],
+                "generationConfig": {
+                    "responseModalities": ["AUDIO"],
+                    "speechConfig": {
+                        "voiceConfig": {
+                            "prebuiltVoiceConfig": {"voiceName": voice_name}
+                        }
+                    },
+                },
+            }
+            res = _STREAM_SESSION.post(url, json=payload, headers={"Content-Type": "application/json"}, timeout=12)
+            if not res.ok:
+                continue
+            data = res.json()
+            parts = (((data.get("candidates") or [{}])[0].get("content") or {}).get("parts") or [])
+            for pt in parts:
+                inline = pt.get("inlineData") or {}
+                b64 = inline.get("data")
+                if b64:
+                    raw_bytes = base64.b64decode(b64)
+                    mime = str(inline.get("mimeType") or "").lower()
+                    if "pcm" in mime or "l16" in mime:
+                        rate_m = re.search(r"rate=(\d+)", mime)
+                        sr = int(rate_m.group(1)) if rate_m else 24000
+                        return _vg_pcm_to_wav(raw_bytes, sr), "audio/wav"
+                    return raw_bytes, (mime or "audio/wav")
+        except Exception:
+            continue
+    return None
+
+
+async def _vg_tts_edge(text: str) -> Optional[tuple[bytes, str, str]]:
+    """Guaranteed male deep baritone neural TTS via edge-tts (works free on Vercel & localhost)."""
+    try:
+        import edge_tts
+    except Exception:
+        return None
+    for voice_id, pitch, rate in (
+        ("en-US-EricNeural", "-22Hz", "+10%"),
+        ("en-US-ChristopherNeural", "-22Hz", "+10%"),
+        ("en-GB-RyanNeural", "-20Hz", "+8%"),
+    ):
+        try:
+            comm = edge_tts.Communicate(text, voice=voice_id, pitch=pitch, rate=rate)
+            chunks = []
+            async for msg in comm.stream():
+                if msg.get("type") == "audio" and msg.get("data"):
+                    chunks.append(msg["data"])
+            if chunks:
+                audio_bytes = b"".join(chunks)
+                if len(audio_bytes) > 600:
+                    return audio_bytes, "audio/mpeg", f"edge-{voice_id.split('-')[-1].lower()}"
+        except Exception:
+            continue
+    return None
+
+
+@router.post("/ai/vegeta-tts")
+async def ai_vegeta_tts(req: Request):
+    """Synthesize Prince Vegeta speech using RVC/Zero-Shot cloning, Gemini Gravelly Baritone, or Deep Male Edge TTS."""
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+
+    clean_text = _vg_tts_clean_text(body.get("text") or "")
+    if not clean_text:
+        raise HTTPException(status_code=400, detail="Text is required")
+
+    cache_key = clean_text.lower()
+    cached = _VEGETA_TTS_CACHE.get(cache_key)
+    if cached:
+        audio_bytes, ctype, engine = cached
+        return Response(
+            content=audio_bytes,
+            media_type=ctype,
+            headers={
+                "X-Vegeta-Engine": f"{engine}-cache",
+                "Access-Control-Expose-Headers": "X-Vegeta-Engine",
+                "Cache-Control": "public, max-age=3600",
+            },
+        )
+
+    audio_bytes: Optional[bytes] = None
+    media_type = "audio/mpeg"
+    engine = "edge-male"
+
+    # Tier 1: Explicit RVC / Fish Audio / ElevenLabs Vegeta Voice Clone (if configured via env)
+    rvc_url = (os.environ.get("VEGETA_RVC_URL") or "").strip()
+    fish_key = (os.environ.get("FISH_AUDIO_API_KEY") or "").strip()
+    fish_model = (os.environ.get("FISH_AUDIO_VEGETA_ID") or "").strip()
+    if rvc_url:
+        try:
+            rr = _STREAM_SESSION.post(rvc_url, json={"text": clean_text}, timeout=12)
+            if rr.ok and len(rr.content) > 1000:
+                audio_bytes = rr.content
+                media_type = rr.headers.get("Content-Type", "audio/wav")
+                engine = "rvc-clone"
+        except Exception:
+            pass
+    if not audio_bytes and fish_key and fish_model:
+        try:
+            fr = _STREAM_SESSION.post(
+                "https://api.fish.audio/v1/tts",
+                json={"text": clean_text, "reference_id": fish_model, "format": "mp3"},
+                headers={"Authorization": f"Bearer {fish_key}", "Content-Type": "application/json"},
+                timeout=12,
+            )
+            if fr.ok and len(fr.content) > 1000:
+                audio_bytes = fr.content
+                media_type = "audio/mpeg"
+                engine = "fish-clone"
+        except Exception:
+            pass
+
+    # Tier 2: Zero-Shot Christopher Sabat Voice Clone (HF Chatterbox with optional HF_TOKEN)
+    if not audio_bytes:
+        hf_token = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGINGFACE_TOKEN") or "").strip()
+        cb_res = _vg_tts_chatterbox(clean_text, hf_token=hf_token)
+        if cb_res:
+            audio_bytes, media_type = cb_res
+            engine = "chatterbox-clone"
+
+    # Tier 3: Gemini 2.5 Native Dramatic Male Baritone (Algenib Gravelly) when GEMINI_API_KEY is active
+    if not audio_bytes:
+        gem_key = (os.environ.get("GEMINI_API_KEY") or os.environ.get("VITE_GEMINI_API_KEY") or "").strip()
+        if gem_key:
+            gem_res = _vg_tts_gemini(clean_text, gem_key)
+            if gem_res:
+                audio_bytes, media_type = gem_res
+                engine = "gemini-algenib"
+
+    # Tier 4: Guaranteed Vercel-free Deep Male Neural TTS (en-US-EricNeural / ChristopherNeural -22Hz)
+    if not audio_bytes:
+        edge_res = await _vg_tts_edge(clean_text)
+        if edge_res:
+            audio_bytes, media_type, engine = edge_res
+
+    if not audio_bytes:
+        raise HTTPException(status_code=503, detail="Vegeta TTS synthesis unavailable")
+
+    if len(_VEGETA_TTS_CACHE) >= 48:
+        _VEGETA_TTS_CACHE.pop(next(iter(_VEGETA_TTS_CACHE)), None)
+    _VEGETA_TTS_CACHE[cache_key] = (audio_bytes, media_type, engine)
+
+    return Response(
+        content=audio_bytes,
+        media_type=media_type,
+        headers={
+            "X-Vegeta-Engine": engine,
+            "Access-Control-Expose-Headers": "X-Vegeta-Engine",
+            "Cache-Control": "public, max-age=3600",
+        },
+    )
+
+
+@router.post("/ai/voice-transcribe")
+async def ai_voice_transcribe(req: Request):
+    """Universal mobile voice-search transcription fallback (Gemini Audio / Whisper) when Web Speech API is unavailable."""
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+
+    b64_raw = str(body.get("audio") or "").strip()
+    if not b64_raw:
+        raise HTTPException(status_code=400, detail="Audio payload is required")
+    mime_type = str(body.get("mimeType") or "audio/webm").split(";")[0].strip() or "audio/webm"
+    if "," in b64_raw:
+        header, b64_data = b64_raw.split(",", 1)
+        m_mime = re.search(r"data:([^;]+)", header)
+        if m_mime:
+            mime_type = m_mime.group(1)
+    else:
+        b64_data = b64_raw
+
+    try:
+        audio_bytes = base64.b64decode(b64_data)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid audio encoding")
+    if len(audio_bytes) < 500 or len(audio_bytes) > 6 * 1024 * 1024:
+        return {"ok": False, "text": ""}
+
+    gem_key = (os.environ.get("GEMINI_API_KEY") or os.environ.get("VITE_GEMINI_API_KEY") or "").strip()
+    if gem_key and not gem_key.startswith("0x"):
+        for model in ("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"):
+            try:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={gem_key}"
+                payload = {
+                    "contents": [{
+                        "parts": [
+                            {"inlineData": {"mimeType": mime_type, "data": base64.b64encode(audio_bytes).decode("ascii")}},
+                            {"text": "Transcribe ONLY the exact spoken words or anime title from this short voice search clip. Return plain text only with no quotes, punctuation filler, or explanation. If silent or unintelligible, return empty string."},
+                        ]
+                    }],
+                    "generationConfig": {"temperature": 0.0, "maxOutputTokens": 60},
+                }
+                res = _STREAM_SESSION.post(url, json=payload, headers={"Content-Type": "application/json"}, timeout=10)
+                if res.ok:
+                    parts = (((res.json().get("candidates") or [{}])[0].get("content") or {}).get("parts") or [])
+                    txt = " ".join(str(p.get("text") or "") for p in parts).strip().strip('"\'.,!?')
+                    return {"ok": True, "text": txt, "engine": model}
+            except Exception:
+                continue
+
+    # Optional HF Inference Whisper fallback if HF_TOKEN is set
+    hf_token = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGINGFACE_TOKEN") or "").strip()
+    if hf_token:
+        try:
+            hr = _STREAM_SESSION.post(
+                "https://router.huggingface.co/hf-inference/models/openai/whisper-large-v3-turbo",
+                headers={"Authorization": f"Bearer {hf_token}", "Content-Type": mime_type},
+                data=audio_bytes,
+                timeout=12,
+            )
+            if hr.ok:
+                txt = str((hr.json() or {}).get("text") or "").strip().strip('"\'.,!?')
+                return {"ok": True, "text": txt, "engine": "hf-whisper"}
+        except Exception:
+            pass
+
+    return {"ok": False, "text": "", "error": "transcription_unavailable"}
 
 
 # ─── Episode & Anime Discussion System (Google Auth Restricted) ─────

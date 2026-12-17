@@ -1,6 +1,6 @@
 import {
-  STREAM_REQUEST_HEADERS,
   parseSafeUpstreamUrl,
+  buildStreamHeaders,
   buildCandidateUrls,
   corsHeaders,
   fetchWithHedge,
@@ -17,12 +17,13 @@ export default async function handler(request) {
 
   const reqUrl = new URL(request.url);
   const rawTarget = reqUrl.searchParams.get('url') || '';
+  const rawRef = reqUrl.searchParams.get('ref') || '';
   const parsed = parseSafeUpstreamUrl(rawTarget);
   if (!parsed) {
     return new Response('Invalid segment URL', { status: 400, headers: corsHeaders() });
   }
 
-  const headers = { ...STREAM_REQUEST_HEADERS };
+  const headers = buildStreamHeaders(parsed, rawRef);
   const rangeHdr = request.headers.get('range');
   if (rangeHdr) headers.Range = rangeHdr;
 
@@ -30,7 +31,7 @@ export default async function handler(request) {
 
   try {
     const { res: upstream } = await fetchWithHedge(candidates, headers, {
-      hedgeMs: 1550,
+      hedgeMs: 1250,
       timeoutMs: 7000,
       acceptOk: (s) => s === 200 || s === 206,
     });

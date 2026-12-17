@@ -1868,25 +1868,98 @@ def _rewrite_hls_playlist(raw_text: str, url: str, ref: str = "") -> str:
     return "\n".join(out_lines)
 
 
+_ZOKO_MIRROR_HOSTS = (
+    "https://hls1.zoko1.cfd",
+    "https://hls1.proxy1.cfd",
+    "https://hls.dramahot.top",
+    "https://hls1.drama1.cfd",
+)
+_ZOKO_HOST_NAMES = {"hls.dramahot.top", "hls1.drama1.cfd", "hls1.zoko1.cfd", "hls1.proxy1.cfd"}
+_ZOKO_BAD_HOSTS: dict[str, float] = {}
+
+
+def _mark_zoko_host_bad(target_url: str, ttl: float = 600.0):
+    parsed = urllib.parse.urlparse(target_url)
+    host = (parsed.netloc or "").lower()
+    if host in _ZOKO_HOST_NAMES:
+        _ZOKO_BAD_HOSTS[f"{parsed.scheme}://{host}"] = _time.time() + ttl
+
+
+def _build_zoko_mirror_candidates(url: str) -> list[str]:
+    parsed = urllib.parse.urlparse(url)
+    host = (parsed.netloc or "").lower()
+    path = parsed.path or ""
+    if not (path.startswith(("/p/", "/s/", "/v/")) or host in _ZOKO_HOST_NAMES):
+        return [url]
+    suffix = f"{path}{'?' + parsed.query if parsed.query else ''}"
+    raw_cands = [url]
+    for mirror in _ZOKO_MIRROR_HOSTS:
+        alt = f"{mirror}{suffix}"
+        if alt not in raw_cands:
+            raw_cands.append(alt)
+    now = _time.time()
+    good = []
+    bad = []
+    for c in raw_cands:
+        cp = urllib.parse.urlparse(c)
+        origin = f"{cp.scheme}://{(cp.netloc or '').lower()}"
+        if _ZOKO_BAD_HOSTS.get(origin, 0.0) > now:
+            bad.append(c)
+        else:
+            good.append(c)
+    return good + bad
+
+
+def _fetch_upstream_with_mirrors(url: str, req_headers: dict, timeout=(2.5, 7.0)):
+    """Fetch playlist/subtitle/manifest URL with automatic Zoko CDN mirror failover on 403/5xx/timeout."""
+    candidates = _build_zoko_mirror_candidates(url)
+    last_resp = None
+    last_err = None
+    for cand in candidates:
+        try:
+            resp = _STREAM_SESSION.get(cand, headers=req_headers, timeout=timeout)
+            if resp.status_code == 200:
+                return resp, cand
+            if resp.status_code in (403, 429, 500, 502, 503, 504):
+                _mark_zoko_host_bad(cand)
+            if last_resp is not None:
+                try:
+                    last_resp.close()
+                except Exception:
+                    pass
+            last_resp = resp
+        except Exception as e:
+            _mark_zoko_host_bad(cand, ttl=180.0)
+            last_err = e
+            continue
+    if last_resp is not None:
+        return last_resp, url
+    if last_err is not None:
+        raise last_err
+    raise RuntimeError("No upstream candidates succeeded")
+
+
 def _warm_hls_master(master_url: str, req_headers: dict, ref: str = ""):
-    """Fetch master.m3u8, rewrite it, parse quality variants, and pre-warm top 2 variants."""
+    """Fetch master.m3u8 (with mirror failover), rewrite it, parse quality variants, and pre-warm top 2 variants."""
     qualities = []
     master_playlist_text = ""
-    mr = _STREAM_SESSION.get(master_url, headers=req_headers, timeout=(2.5, 6.0))
+    mr, eff_master_url = _fetch_upstream_with_mirrors(master_url, req_headers, timeout=(2.5, 6.0))
     if mr.status_code == 200 and "#EXTM3U" in mr.text:
-        master_playlist_text = _rewrite_hls_playlist(mr.text, master_url, ref=ref)
+        master_playlist_text = _rewrite_hls_playlist(mr.text, eff_master_url, ref=ref)
         _HLS_PLAYLIST_CACHE[(master_url, ref)] = (_time.time(), master_playlist_text)
-        qualities = _parse_master_variants(mr.text, master_url, ref=ref)
+        _HLS_PLAYLIST_CACHE[(eff_master_url, ref)] = (_time.time(), master_playlist_text)
+        qualities = _parse_master_variants(mr.text, eff_master_url, ref=ref)
         if qualities:
             from concurrent.futures import ThreadPoolExecutor
 
             def _warm_variant(q_item):
                 raw_v = q_item["raw_url"]
                 try:
-                    vr = _STREAM_SESSION.get(raw_v, headers=req_headers, timeout=(2.5, 5.5))
+                    vr, eff_v_url = _fetch_upstream_with_mirrors(raw_v, req_headers, timeout=(2.5, 5.5))
                     if vr.status_code == 200 and "#EXTM3U" in vr.text:
-                        rewritten = _rewrite_hls_playlist(vr.text, raw_v, ref=ref)
+                        rewritten = _rewrite_hls_playlist(vr.text, eff_v_url, ref=ref)
                         _HLS_PLAYLIST_CACHE[(raw_v, ref)] = (_time.time(), rewritten)
+                        _HLS_PLAYLIST_CACHE[(eff_v_url, ref)] = (_time.time(), rewritten)
                         return rewritten
                 except Exception:
                     pass
@@ -1970,7 +2043,7 @@ def player_resolve(url: str = Query(...)):
 
         r = _STREAM_SESSION.get(url, headers={
             "User-Agent": _STREAM_HEADERS["User-Agent"],
-            "Referer": "https://hianime.at/",
+            "Referer": "https://hianime.fm/",
         }, timeout=10)
         if r.status_code != 200:
             raise HTTPException(status_code=502, detail=f"Upstream embed returned {r.status_code}")
@@ -2054,11 +2127,11 @@ def player_hls(url: str = Query(...), ref: str = Query("")):
         )
 
     try:
-        r = _STREAM_SESSION.get(url, headers=_build_stream_headers(url, eff_ref), timeout=10)
+        r, eff_url = _fetch_upstream_with_mirrors(url, _build_stream_headers(url, eff_ref), timeout=(2.5, 8.0))
         if r.status_code != 200:
             raise HTTPException(status_code=r.status_code, detail="Upstream HLS playlist error")
 
-        content = _rewrite_hls_playlist(r.text, url, ref=eff_ref)
+        content = _rewrite_hls_playlist(r.text, eff_url, ref=eff_ref)
         if len(_HLS_PLAYLIST_CACHE) > 300:
             _HLS_PLAYLIST_CACHE.clear()
         _HLS_PLAYLIST_CACHE[cache_key] = (_time.time(), content)
@@ -2082,13 +2155,7 @@ def player_segment(request: Request, url: str = Query(...), ref: str = Query("")
     if not url.startswith("http://") and not url.startswith("https://"):
         raise HTTPException(status_code=400, detail="Invalid segment URL")
 
-    parsed = urllib.parse.urlparse(url)
-    candidate_urls = [url]
-    if parsed.path.startswith("/s/"):
-        for fallback_host in ("https://hls1.drama1.cfd", "https://hls1.zoko1.cfd", "https://hls1.proxy1.cfd", "https://hls.dramahot.top"):
-            alt = f"{fallback_host}{parsed.path}{'?' + parsed.query if parsed.query else ''}"
-            if alt not in candidate_urls:
-                candidate_urls.append(alt)
+    candidate_urls = _build_zoko_mirror_candidates(url)
 
     req_hdrs = _build_stream_headers(url, ref)
     range_hdr = request.headers.get("range")
@@ -2129,6 +2196,8 @@ def player_segment(request: Request, url: str = Query(...), ref: str = Query("")
         last_status = r0.status_code
         if r0.status_code in (200, 206):
             return _build_stream_response(r0)
+        if r0.status_code in (403, 429, 500, 502, 503, 504):
+            _mark_zoko_host_bad(candidate_urls[0])
         r0.close()
     except Exception:
         pass
@@ -2176,7 +2245,7 @@ def player_vtt(url: str = Query(...)):
         raise HTTPException(status_code=400, detail="Invalid VTT URL")
 
     try:
-        r = _STREAM_SESSION.get(url, headers=_STREAM_HEADERS, timeout=10)
+        r, _ = _fetch_upstream_with_mirrors(url, _STREAM_HEADERS, timeout=(2.5, 8.0))
         if r.status_code != 200:
             raise HTTPException(status_code=r.status_code, detail="Failed to fetch subtitle file")
         return Response(
@@ -2203,10 +2272,10 @@ def player_playlist_segments(url: str = Query(...)):
         raise HTTPException(status_code=400, detail="Invalid playlist URL")
 
     try:
-        r = _STREAM_SESSION.get(url, headers=_STREAM_HEADERS, timeout=12)
+        r, eff_pl_url = _fetch_upstream_with_mirrors(url, _STREAM_HEADERS, timeout=(2.5, 10.0))
         if r.status_code != 200:
             raise HTTPException(status_code=r.status_code, detail="Upstream playlist fetch failed")
-
+        url = eff_pl_url
         parsed_base = urllib.parse.urlparse(url)
         origin = f"{parsed_base.scheme}://{parsed_base.netloc}"
 
@@ -2252,10 +2321,10 @@ def player_download(url: str = Query(...), filename: str = Query("KuroAnime_Epis
     if not safe_name.endswith(".ts") and not safe_name.endswith(".mp4"):
         safe_name += ".ts"
 
-    r = _STREAM_SESSION.get(url, headers=_STREAM_HEADERS, timeout=12)
+    r, eff_dl_url = _fetch_upstream_with_mirrors(url, _STREAM_HEADERS, timeout=(2.5, 10.0))
     if r.status_code != 200:
         raise HTTPException(status_code=r.status_code, detail="Failed to fetch playlist for download")
-
+    url = eff_dl_url
     parsed_base = urllib.parse.urlparse(url)
     origin = f"{parsed_base.scheme}://{parsed_base.netloc}"
 
@@ -2269,7 +2338,7 @@ def player_download(url: str = Query(...), filename: str = Query("KuroAnime_Epis
     def _stream_generator():
         for seg_url in seg_urls:
             try:
-                sr = _STREAM_SESSION.get(seg_url, headers=_STREAM_HEADERS, timeout=15)
+                sr, _ = _fetch_upstream_with_mirrors(seg_url, _STREAM_HEADERS, timeout=(3.0, 12.0))
                 if sr.status_code == 200 and sr.content:
                     yield sr.content
             except Exception:
@@ -2295,7 +2364,7 @@ def clean_stream(url: str = Query(...)):
             url,
             headers={
                 "User-Agent": _STREAM_HEADERS["User-Agent"],
-                "Referer": "https://hianime.at/",
+                "Referer": "https://hianime.fm/",
             },
             timeout=10,
         )

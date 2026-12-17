@@ -1,6 +1,7 @@
 import {
-  STREAM_REQUEST_HEADERS,
   parseSafeUpstreamUrl,
+  inferStreamReferer,
+  buildStreamHeaders,
   buildCandidateUrls,
   corsHeaders,
   fetchWithHedge,
@@ -18,21 +19,24 @@ export default async function handler(request) {
 
   const reqUrl = new URL(request.url);
   const rawTarget = reqUrl.searchParams.get('url') || '';
+  const rawRef = reqUrl.searchParams.get('ref') || '';
   const parsed = parseSafeUpstreamUrl(rawTarget);
   if (!parsed) {
     return new Response('Invalid HLS URL', { status: 400, headers: corsHeaders() });
   }
 
+  const effRef = inferStreamReferer(parsed, rawRef);
+  const headers = buildStreamHeaders(parsed, effRef);
   const candidates = buildCandidateUrls(parsed.href, parsed);
 
   try {
-    const { res: upstream } = await fetchWithHedge(candidates, STREAM_REQUEST_HEADERS, {
-      hedgeMs: 1500,
+    const { res: upstream } = await fetchWithHedge(candidates, headers, {
+      hedgeMs: 1200,
       timeoutMs: 6500,
       acceptOk: (s) => s === 200,
     });
     const rawText = await upstream.text();
-    const rewritten = rewriteHlsPlaylist(rawText, parsed.href);
+    const rewritten = rewriteHlsPlaylist(rawText, parsed.href, effRef);
 
     return new Response(rewritten, {
       status: 200,

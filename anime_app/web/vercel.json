@@ -8,7 +8,7 @@
   },
   "functions": {
     "api/index.py": {
-      "includeFiles": "api/*.{db*,json.gz,npz,html}",
+      "includeFiles": "api/*.{db*,json.gz,npz,html,mp3}",
       "maxDuration": 60
     }
   },
@@ -65,7 +65,7 @@
       "destination": "/api/index.py"
     },
     {
-      "source": "/((?!api/).*)",
+      "source": "/((?!api/|_vercel/|assets/).*)",
       "destination": "/index.html"
     }
   ]

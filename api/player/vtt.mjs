@@ -1,7 +1,9 @@
 import {
-  STREAM_REQUEST_HEADERS,
   parseSafeUpstreamUrl,
+  buildStreamHeaders,
+  buildCandidateUrls,
   corsHeaders,
+  fetchWithHedge,
 } from './_shared.mjs';
 
 export const config = {
@@ -15,26 +17,21 @@ export default async function handler(request) {
 
   const reqUrl = new URL(request.url);
   const rawTarget = reqUrl.searchParams.get('url') || '';
+  const rawRef = reqUrl.searchParams.get('ref') || '';
   const parsed = parseSafeUpstreamUrl(rawTarget);
   if (!parsed) {
     return new Response('Invalid VTT URL', { status: 400, headers: corsHeaders() });
   }
 
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 8000);
+  const headers = buildStreamHeaders(parsed, rawRef);
+  const candidates = buildCandidateUrls(parsed.href, parsed);
+
   try {
-    const upstream = await fetch(parsed.href, {
-      headers: STREAM_REQUEST_HEADERS,
-      signal: ctrl.signal,
-      redirect: 'follow',
+    const { res: upstream } = await fetchWithHedge(candidates, headers, {
+      hedgeMs: 1200,
+      timeoutMs: 7500,
+      acceptOk: (s) => s === 200,
     });
-    clearTimeout(timer);
-    if (!upstream.ok) {
-      return new Response('Failed to fetch subtitle file', {
-        status: upstream.status,
-        headers: corsHeaders(),
-      });
-    }
     return new Response(upstream.body, {
       status: 200,
       headers: corsHeaders({
@@ -44,7 +41,6 @@ export default async function handler(request) {
       }),
     });
   } catch {
-    clearTimeout(timer);
     return new Response('Subtitle proxy error', {
       status: 502,
       headers: corsHeaders({ 'Cache-Control': 'no-store' }),
