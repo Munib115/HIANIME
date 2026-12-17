@@ -1940,7 +1940,7 @@ def _fetch_upstream_with_mirrors(url: str, req_headers: dict, timeout=(2.5, 7.0)
 
 
 def _warm_hls_master(master_url: str, req_headers: dict, ref: str = ""):
-    """Fetch master.m3u8 (with mirror failover), rewrite it, parse quality variants, and pre-warm top 2 variants."""
+    """Fetch master.m3u8 (with mirror failover), rewrite it, and warm variant playlists without blocking multi-variant startup."""
     qualities = []
     master_playlist_text = ""
     mr, eff_master_url = _fetch_upstream_with_mirrors(master_url, req_headers, timeout=(2.5, 6.0))
@@ -1950,8 +1950,6 @@ def _warm_hls_master(master_url: str, req_headers: dict, ref: str = ""):
         _HLS_PLAYLIST_CACHE[(eff_master_url, ref)] = (_time.time(), master_playlist_text)
         qualities = _parse_master_variants(mr.text, eff_master_url, ref=ref)
         if qualities:
-            from concurrent.futures import ThreadPoolExecutor
-
             def _warm_variant(q_item):
                 raw_v = q_item["raw_url"]
                 try:
@@ -1965,11 +1963,17 @@ def _warm_hls_master(master_url: str, req_headers: dict, ref: str = ""):
                     pass
                 return ""
 
-            targets = qualities[:2]
-            with ThreadPoolExecutor(max_workers=len(targets)) as ex:
-                for q_item, pl_text in zip(targets, ex.map(_warm_variant, targets)):
-                    if pl_text:
-                        q_item["playlist_text"] = pl_text
+            if len(qualities) == 1:
+                pl_text = _warm_variant(qualities[0])
+                if pl_text:
+                    qualities[0]["playlist_text"] = pl_text
+            else:
+                # Multi-variant Auto mode uses master_playlist directly; warm top variants in background
+                targets = list(qualities[:2])
+                def _bg_warm():
+                    for q_item in targets:
+                        _warm_variant(q_item)
+                _threading.Thread(target=_bg_warm, daemon=True).start()
     return mr.status_code, master_playlist_text, qualities
 
 

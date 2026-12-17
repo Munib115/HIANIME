@@ -1444,13 +1444,13 @@ export class NetflixPlayer {
         progressive: true,
         enableWorker: true,
         lowLatencyMode: false,
-        abrEwmaDefaultEstimate: 5500000,
+        abrEwmaDefaultEstimate: 1400000,
         fragLoadPolicy: {
           default: {
-            maxTimeToFirstByteMs: 5500,
-            maxLoadTimeMs: 18000,
-            timeoutRetry: { maxNumRetry: 6, retryDelayMs: 150, maxRetryDelayMs: 1200 },
-            errorRetry: { maxNumRetry: 6, retryDelayMs: 250, maxRetryDelayMs: 2500 },
+            maxTimeToFirstByteMs: 4000,
+            maxLoadTimeMs: 15000,
+            timeoutRetry: { maxNumRetry: 6, retryDelayMs: 100, maxRetryDelayMs: 1000 },
+            errorRetry: { maxNumRetry: 6, retryDelayMs: 150, maxRetryDelayMs: 1800 },
           },
         },
         manifestLoadPolicy: {

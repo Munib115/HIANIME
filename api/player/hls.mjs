@@ -31,7 +31,7 @@ export default async function handler(request) {
 
   try {
     const { res: upstream } = await fetchWithHedge(candidates, headers, {
-      hedgeMs: 1200,
+      hedgeMs: 450,
       timeoutMs: 6500,
       acceptOk: (s) => s === 200,
     });
