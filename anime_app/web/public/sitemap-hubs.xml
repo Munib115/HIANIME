@@ -308,6 +308,12 @@
     <priority>0.8</priority>
   </url>
   <url>
+    <loc>https://kuroanime-flax.vercel.app/genre/gourmet</loc>
+    <lastmod>2026-12-18</lastmod>
+    <changefreq>weekly</changefreq>
+    <priority>0.8</priority>
+  </url>
+  <url>
     <loc>https://kuroanime-flax.vercel.app/genre/police</loc>
     <lastmod>2026-12-18</lastmod>
     <changefreq>weekly</changefreq>
@@ -315,12 +321,6 @@
   </url>
   <url>
     <loc>https://kuroanime-flax.vercel.app/genre/samurai</loc>
-    <lastmod>2026-12-18</lastmod>
-    <changefreq>weekly</changefreq>
-    <priority>0.8</priority>
-  </url>
-  <url>
-    <loc>https://kuroanime-flax.vercel.app/genre/gourmet</loc>
     <lastmod>2026-12-18</lastmod>
     <changefreq>weekly</changefreq>
     <priority>0.8</priority>
