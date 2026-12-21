@@ -8035,6 +8035,11 @@ def _generate_vegeta_response(user_msg: str, kb: dict, user_context: dict = None
     if order_res:
         return order_res
 
+    # 1.45. New 2026, Currently Airing & Upcoming 2027+ Anime Releases
+    upcoming_res = _vg_handle_upcoming_inquiry(msg_low, kb)
+    if upcoming_res:
+        return upcoming_res
+
     # 1.5. Reverse Plot / Forgotten Anime Identification (check before character aliases when describing a story)
     identify_phrase = any(k in msg_low for k in [
         "what is that anime", "what's that anime", "whats that anime", "which anime", "forgot the name",
@@ -8409,6 +8414,10 @@ def ai_status():
         "total_anime": kb["total_anime"],
         "total_episodes": kb["total_episodes"],
         "stats": kb.get("stats", {}),
+        "mal_knowledge_count": int(kb.get("mal_knowledge_count") or 0),
+        "char_lore_count": int(kb.get("char_lore_count") or 0),
+        "upcoming_count": int((kb.get("upcoming") or {}).get("count") or 0),
+        "upcoming_synced_at": (kb.get("upcoming") or {}).get("synced_at") or "",
         "has_cline_key": bool(env_cline_key),
         "has_gemini_key": has_gemini,
         "default_provider": default_provider,
@@ -8571,6 +8580,22 @@ def get_vegeta_full_knowledge():
                         existing_norm.add(ns)
             tags = meta.get("tg") or []
             chars = meta.get("ch") or []
+            if meta.get("stat"):
+                it["al_status"] = meta["stat"]
+            if meta.get("sd"):
+                it["start_date"] = meta["sd"]
+            if meta.get("sn"):
+                it["al_season"] = f"{meta['sn']} {meta.get('sy') or ''}".strip()
+            if meta.get("tr"):
+                it["trailer_url"] = meta["tr"]
+            if meta.get("nxt"):
+                it["next_airing_episode"] = meta["nxt"]
+            if meta.get("rel"):
+                it["relations"] = meta["rel"]
+            if meta.get("sc") and not it.get("score"):
+                it["score"] = float(meta["sc"])
+            if meta.get("ep") and (not it.get("episode_count") or it.get("episode_count") == 0):
+                it["episode_count"] = int(meta["ep"])
 
         it["tags"] = tags
         it["tags_lower"] = " ".join(tags).lower()
@@ -8682,6 +8707,72 @@ def get_vegeta_full_knowledge():
 
     kb["char_lore_by_key"] = char_lore_by_key
     kb["seiyuu_index"] = seiyuu_index
+    kb["mal_knowledge_count"] = len(mal_data)
+    kb["char_lore_count"] = len(lore_list)
+
+    # Merge Server 3 (Haseeb Server) presence and live counts
+    s3_anime_count = 0
+    s3_ep_count = 0
+    s3_stream_count = 0
+    try:
+        h_an_rows = haseeb_rows("SELECT anime_id, anilist_id FROM anime")
+        s3_anime_count = len(h_an_rows)
+        h_ep_r = haseeb_rows("SELECT COUNT(*) AS n FROM episodes")
+        h_st_r = haseeb_rows("SELECT COUNT(*) AS n FROM streams")
+        s3_ep_count = h_ep_r[0]["n"] if h_ep_r else 0
+        s3_stream_count = h_st_r[0]["n"] if h_st_r else 0
+        for hr in h_an_rows:
+            hid = hr.get("anime_id")
+            hal = hr.get("anilist_id")
+            if hid in by_id:
+                by_id[hid]["on_haseeb"] = True
+            elif hal and int(hal) > 0 and int(hal) in by_al:
+                by_al[int(hal)]["on_haseeb"] = True
+    except Exception:
+        pass
+
+    # Load dedicated New 2026 / Airing / Upcoming 2027+ anime knowledge base
+    upcoming_payload = {"synced_at": "", "count": 0, "buckets": {}, "items": []}
+    for up_path in [
+        os.path.join(CURRENT_DIR, "vegeta_upcoming_knowledge.json.gz"),
+        os.path.join(PARENT_DIR, "vegeta_upcoming_knowledge.json.gz"),
+        os.path.join(CURRENT_DIR, "api", "vegeta_upcoming_knowledge.json.gz"),
+        os.path.join(os.getcwd(), "api", "vegeta_upcoming_knowledge.json.gz"),
+        os.path.join(os.getcwd(), "anime_app", "web", "api", "vegeta_upcoming_knowledge.json.gz"),
+    ]:
+        if os.path.exists(up_path):
+            try:
+                import gzip as _gzip
+                with _gzip.open(up_path, "rb") as _uf:
+                    loaded_up = json.loads(_uf.read().decode("utf-8"))
+                if isinstance(loaded_up, dict) and loaded_up.get("items"):
+                    upcoming_payload = loaded_up
+                    break
+            except Exception as _ue:
+                print(f"Upcoming knowledge load error ({up_path}): {_ue}")
+
+    up_items = upcoming_payload.get("items") or []
+    up_by_al = {}
+    up_by_norm = {}
+    for ur in up_items:
+        u_al = ur.get("al")
+        if u_al:
+            local_hit = by_al.get(int(u_al))
+            if local_hit:
+                ur["kuro_id"] = local_hit["anime_id"]
+            up_by_al[int(u_al)] = ur
+        for raw_t in [ur.get("t"), ur.get("ro"), ur.get("nat")] + list(ur.get("syn") or []):
+            nt = _normalize_str(raw_t or "")
+            if nt and len(nt) >= 3:
+                up_by_norm.setdefault(nt, ur)
+    kb["upcoming"] = {
+        "synced_at": upcoming_payload.get("synced_at") or "",
+        "count": len(up_items),
+        "buckets": upcoming_payload.get("buckets") or {},
+        "items": up_items,
+        "by_al": up_by_al,
+        "by_norm": up_by_norm,
+    }
 
     # Load named episode titles from hianime.db for episode-level scene recognition
     try:
@@ -8772,7 +8863,14 @@ def get_vegeta_full_knowledge():
         "server2_munib_episodes": s2_episodes,
         "server2_munib_streams": s2_streams,
         "server2_munib_dub_anime": s2_dub_anime,
-        "total_streams": s1_streams + s2_streams,
+        "server3_haseeb_anime": s3_anime_count,
+        "server3_haseeb_episodes": s3_ep_count,
+        "server3_haseeb_streams": s3_stream_count,
+        "total_streams": s1_streams + s2_streams + s3_stream_count,
+        "upcoming_tracked": len(up_items),
+        "upcoming_synced_at": upcoming_payload.get("synced_at") or "",
+        "mal_knowledge_count": len(mal_data),
+        "char_lore_count": len(lore_list),
         "currently_airing": airing,
         "type_counts": dict(sorted(type_counts.items(), key=lambda x: -x[1])),
         "genre_counts": dict(sorted(genre_counts.items(), key=lambda x: -x[1])[:45]),
@@ -8812,9 +8910,137 @@ def _vegeta_line(it, synopsis_len=260):
         line += f" | tags: {', '.join(it['tags'][:6])}"
     if it.get("characters"):
         line += f" | chars: {', '.join(c['n'] for c in it['characters'][:5])}"
+    if it.get("next_airing_episode") and (it["next_airing_episode"].get("ep") or it["next_airing_episode"].get("episode")):
+        nep = it["next_airing_episode"].get("ep") or it["next_airing_episode"].get("episode")
+        line += f" | next ep: Ep {nep}"
+    if it.get("trailer_url"):
+        line += f" | trailer: {it['trailer_url']}"
+    if it.get("relations"):
+        rel_strs = [f"{rl.get('t')}: {rl.get('n')}" + (f" ({rl['y']})" if rl.get("y") else "") for rl in it["relations"][:3] if rl.get("n")]
+        if rel_strs:
+            line += f" | relations: {'; '.join(rel_strs)}"
     if syn:
         line += f" | synopsis: {syn}"
     return line
+
+
+def _vg_format_upcoming_line(ur: dict, synopsis_len: int = 200) -> str:
+    title = ur.get("t") or ur.get("ro") or "Unknown"
+    ro = ur.get("ro") or ""
+    date_part = ur.get("sd") or (f"{ur.get('sn', '').title()} {ur.get('sy', '')}".strip()) or "TBA"
+    stat = (ur.get("stat") or "").replace("_", " ").title() or "Announced"
+    fmt = ur.get("fmt") or "TV"
+    eps = f"{ur['ep']} eps" if ur.get("ep") else "TBA eps"
+    sc = f"score {ur['sc']}/10" if ur.get("sc") else "unrated"
+    st = ", ".join(ur.get("st") or []) or "TBA"
+    g = ", ".join((ur.get("g") or [])[:5])
+    syn = (ur.get("ds") or "").replace("\n", " ").strip()
+    if len(syn) > synopsis_len:
+        syn = syn[:synopsis_len].rsplit(" ", 1)[0] + "..."
+    kuro_id = ur.get("kuro_id")
+    prefix = f"[ID {kuro_id}] " if kuro_id else "[UPCOMING] "
+    line = f"- {prefix}{title}" + (f" ({ro})" if ro and ro != title else "")
+    line += f" | {fmt} | {eps} | {stat} | Release: {date_part} | {sc} | Studio: {st}"
+    if g:
+        line += f" | {g}"
+    if ur.get("nxt") and ur["nxt"].get("ep"):
+        line += f" | Next Ep: Ep {ur['nxt']['ep']}"
+    if ur.get("ch"):
+        line += f" | Main Cast: {', '.join(c['n'] + (' (CV: ' + c['va'] + ')' if c.get('va') else '') for c in ur['ch'][:4])}"
+    if ur.get("tr"):
+        line += f" | Trailer: {ur['tr']}"
+    if kuro_id:
+        line += f" | [Watch on KuroAnime](#anime/{kuro_id})"
+    if syn:
+        line += f" | Synopsis: {syn}"
+    return line
+
+
+def _vg_search_upcoming(msg_low: str, kb: dict, limit: int = 8) -> list[dict]:
+    up = kb.get("upcoming") or {}
+    up_items = up.get("items") or []
+    if not up_items:
+        return []
+
+    # Bucket filter keywords
+    if "winter 2027" in msg_low or "jan 2027" in msg_low or "january 2027" in msg_low:
+        filt = [u for u in up_items if u.get("bucket") == "winter_2027" or (u.get("sn") == "WINTER" and u.get("sy") == 2027)]
+    elif "spring 2027" in msg_low:
+        filt = [u for u in up_items if u.get("bucket") == "spring_2027" or (u.get("sn") == "SPRING" and u.get("sy") == 2027)]
+    elif "summer 2027" in msg_low:
+        filt = [u for u in up_items if u.get("bucket") == "summer_2027" or (u.get("sn") == "SUMMER" and u.get("sy") == 2027)]
+    elif "fall 2027" in msg_low or "autumn 2027" in msg_low:
+        filt = [u for u in up_items if u.get("bucket") == "fall_2027" or (u.get("sn") == "FALL" and u.get("sy") == 2027)]
+    elif "fall 2026" in msg_low or "autumn 2026" in msg_low:
+        filt = [u for u in up_items if u.get("bucket") == "fall_2026" or (u.get("sn") == "FALL" and u.get("sy") == 2026)]
+    elif any(k in msg_low for k in ("upcoming", "coming out", "not yet released", "announced", "2027", "next season", "2028", "future anime", "soon")):
+        filt = [u for u in up_items if u.get("stat") == "NOT_YET_RELEASED" or (u.get("sy") or 0) >= 2027]
+    elif any(k in msg_low for k in ("airing now", "currently airing", "airing right now", "ongoing anime", "what's airing", "whats airing", "what is airing", "airing anime")):
+        filt = [u for u in up_items if u.get("stat") == "RELEASING"]
+    elif any(k in msg_low for k in ("new anime", "latest anime", "best of 2026", "best anime of 2026", "top anime of 2026", "2026 anime", "2026 releases", "top 2026", "new in 2026", "newest", "recent release", "newly released")):
+        filt = [u for u in up_items if (u.get("sy") or 0) >= 2026]
+    else:
+        # Check direct title/keyword match in upcoming DB
+        q_norm = _normalize_str(msg_low)
+        q_toks = [t for t in re.findall(r"[a-z0-9]{3,}", msg_low) if t not in _VEGETA_STOPWORDS and t not in ("season", "release", "date", "when", "does", "come", "out", "will", "trailer")]
+        scored = []
+        for u in up_items:
+            titles = " ".join([str(u.get("t") or ""), str(u.get("ro") or ""), " ".join(u.get("syn") or [])]).lower()
+            t_norm = _normalize_str(titles)
+            if q_norm and len(q_norm) >= 5 and q_norm in t_norm:
+                scored.append((100, u.get("pop") or 0, u))
+            elif q_toks:
+                hits = sum(1 for tk in q_toks if tk in titles)
+                if hits >= max(2, len(q_toks)):
+                    scored.append((hits * 10, u.get("pop") or 0, u))
+        scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+        return [u for _, _, u in scored[:limit]]
+
+    # Optional genre refinement
+    g_hits = _detect_query_genres(msg_low)
+    if g_hits:
+        g_filt = [u for u in filt if any(g in " ".join(u.get("g") or []).lower() for g in g_hits)]
+        if g_filt:
+            filt = g_filt
+
+    filt.sort(key=lambda x: (x.get("pop") or 0, x.get("fav") or 0), reverse=True)
+    return filt[:limit]
+
+
+def _vg_handle_upcoming_inquiry(msg_low: str, kb: dict):
+    triggers = (
+        "upcoming anime", "new anime", "winter 2027", "spring 2027", "summer 2027", "fall 2027",
+        "fall 2026", "best anime of 2026", "best 2026 anime", "top anime of 2026", "best of 2026",
+        "2026 anime", "2026 releases", "top 2026", "2027 anime", "anime coming in 2027",
+        "anime coming out", "next season anime", "announced anime", "what anime are coming",
+        "currently airing", "airing right now", "what's airing", "whats airing", "what is airing",
+    )
+    if not any(t in msg_low for t in triggers):
+        return None
+    hits = _vg_search_upcoming(msg_low, kb, limit=6)
+    if not hits:
+        return None
+    synced = (kb.get("upcoming") or {}).get("synced_at") or "latest sync"
+    out = [f"Hmph! My Scouter just pulled the top new & upcoming battles (trained through **{synced}**):\n"]
+    for idx, ur in enumerate(hits, 1):
+        title = ur.get("t") or ur.get("ro") or "Unknown"
+        date_part = ur.get("sd") or f"{ur.get('sn', '').title()} {ur.get('sy', '')}".strip() or "TBA"
+        st = ", ".join(ur.get("st") or []) or "TBA"
+        g = ", ".join((ur.get("g") or [])[:4])
+        syn = (ur.get("ds") or "")[:180].rsplit(" ", 1)[0] + ("..." if len(ur.get("ds") or "") > 180 else "")
+        kuro_id = ur.get("kuro_id")
+        out.append(f"## {idx}. {title}")
+        out.append(f"- **Release:** {date_part} • **Status:** {(ur.get('stat') or '').replace('_', ' ').title()} • **Studio:** {st}")
+        if g:
+            out.append(f"- **Genres:** {g}")
+        if syn:
+            out.append(f"- **Overview:** {syn}")
+        if kuro_id:
+            out.append(f"- [Watch on KuroAnime](#anime/{kuro_id})")
+        if ur.get("tr"):
+            out.append(f"- [Official Trailer]({ur['tr']})")
+        out.append("")
+    return "\n".join(out), None
 
 
 def _vegeta_retrieve(user_msg, history, kb, image_search_result=None, has_image=False):
@@ -8990,7 +9216,7 @@ def _vegeta_retrieve(user_msg, history, kb, image_search_result=None, has_image=
         if lines:
             blocks.append("CATALOG KEYWORD MATCHES:\n" + "\n".join(lines))
 
-    # 4. Always-on context: trending + currently airing (lets Vegeta handle open questions)
+    # 4. Always-on context: trending + currently airing + new/upcoming 2026-2027
     trending = sorted(items, key=lambda x: x.get("popularity") or 0, reverse=True)
     lines = [_vegeta_line(it, 90) for it in trending[:12] if add(it)]
     if lines:
@@ -8999,6 +9225,19 @@ def _vegeta_retrieve(user_msg, history, kb, image_search_result=None, has_image=
     lines = [_vegeta_line(it, 90) for it in airing[:10] if add(it)]
     if lines:
         blocks.append("CURRENTLY AIRING ON KUROANIME:\n" + "\n".join(lines))
+
+    # 5. Trained New 2026 & Upcoming 2027+ Releases Knowledge Base
+    up_matches = _vg_search_upcoming(msg_low, kb, limit=8)
+    if up_matches:
+        up_lines = [_vg_format_upcoming_line(u, 220) for u in up_matches]
+        synced = (kb.get("upcoming") or {}).get("synced_at") or "latest"
+        blocks.append(f"NEW 2026 & UPCOMING 2027+ ANIME DATABASE (synced {synced}):\n" + "\n".join(up_lines))
+    elif any(k in msg_low for k in ("new", "upcoming", "2026", "2027", "latest", "recent", "season", "sequel", "trailer")):
+        up_items_all = (kb.get("upcoming") or {}).get("items") or []
+        top_up = [u for u in up_items_all if u.get("stat") == "NOT_YET_RELEASED"][:6]
+        if top_up:
+            synced = (kb.get("upcoming") or {}).get("synced_at") or "latest"
+            blocks.append(f"TOP UPCOMING 2027+ ANIME (synced {synced}):\n" + "\n".join(_vg_format_upcoming_line(u, 140) for u in top_up))
 
     return "\n\n".join(blocks)
 
@@ -9055,14 +9294,17 @@ YOU ARE AN AGENTIC RESEARCHER WITH A BACKEND BROWSER & TOOLS (very important)
 - After the tools finish, reply concisely in character confirming what you found or did. Do not dump raw tool output or JSON.
 
 KUROANIME CATALOG FACTS (live)
+- Current Date: December 2026
 - Total unique anime: {s.get('total_unique_anime', kb.get('total_anime'))}
 - Server 1 "ZokoAnime": {s.get('server1_zokoanime_anime', 0)} anime, {s.get('server1_zokoanime_episodes', 0)} episodes, {s.get('server1_zokoanime_streams', 0)} streams
 - Server 2 "Munib Server": {s.get('server2_munib_anime', 0)} anime ({s.get('server2_munib_exclusive_anime', 0)} only on Munib Server), {s.get('server2_munib_episodes', 0)} episodes, {s.get('server2_munib_streams', 0)} SUB/DUB streams, {s.get('server2_munib_dub_anime', 0)} anime with English dub
-- Total streams across both servers: {s.get('total_streams', 0)}
+- Server 3 "Haseeb": {s.get('server3_haseeb_anime', 0)} anime, {s.get('server3_haseeb_episodes', 0)} episodes, {s.get('server3_haseeb_streams', 0)} streams
+- Total streams across all servers: {s.get('total_streams', 0)}
+- Deep AI Training: {s.get('mal_knowledge_count', 0)} MAL/AniList anime dossiers, {s.get('char_lore_count', 0)} character lore & Japanese seiyuu profiles, {s.get('upcoming_tracked', 0)} new 2026 / airing / upcoming 2027+ releases (synced {s.get('upcoming_synced_at') or 'live'})
 - Currently airing: {s.get('currently_airing', 0)}
 - By format: {types_txt}
 - Anime per genre: {genres_txt}
-- Users can switch servers (ZokoAnime / Munib Server) and SUB / DUB in the player, keep Continue Watching history, and use My List.
+- Users can switch servers (ZokoAnime / Munib Server / Haseeb) and SUB / DUB in the player, keep Continue Watching history, and use My List.
 
 RELEVANT CATALOG ENTRIES FOR THIS MESSAGE
 {context}
