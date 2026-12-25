@@ -26924,14 +26924,14 @@
     <priority>0.7</priority>
   </url>
   <url>
-    <loc>https://kuroanime-flax.vercel.app/anime/queen-s-blade-rebellion</loc>
-    <lastmod>2026-11-06</lastmod>
+    <loc>https://kuroanime-flax.vercel.app/anime/fate-grand-order-cms</loc>
+    <lastmod>2026-12-25</lastmod>
     <changefreq>weekly</changefreq>
     <priority>0.7</priority>
   </url>
   <url>
-    <loc>https://kuroanime-flax.vercel.app/anime/fate-grand-order-cms</loc>
-    <lastmod>2026-12-23</lastmod>
+    <loc>https://kuroanime-flax.vercel.app/anime/queen-s-blade-rebellion</loc>
+    <lastmod>2026-11-06</lastmod>
     <changefreq>weekly</changefreq>
     <priority>0.7</priority>
   </url>
@@ -40772,6 +40772,12 @@
     <priority>0.7</priority>
   </url>
   <url>
+    <loc>https://kuroanime-flax.vercel.app/anime/doraemon-nobita-and-the-strange-wind-rider</loc>
+    <lastmod>2026-12-25</lastmod>
+    <changefreq>weekly</changefreq>
+    <priority>0.7</priority>
+  </url>
+  <url>
     <loc>https://kuroanime-flax.vercel.app/anime/brave-witches-petersburg-daisenryaku</loc>
     <lastmod>2026-11-06</lastmod>
     <changefreq>weekly</changefreq>
@@ -42100,6 +42106,12 @@
   <url>
     <loc>https://kuroanime-flax.vercel.app/anime/kujibiki-unbalance</loc>
     <lastmod>2026-11-06</lastmod>
+    <changefreq>weekly</changefreq>
+    <priority>0.7</priority>
+  </url>
+  <url>
+    <loc>https://kuroanime-flax.vercel.app/anime/papillon-rose</loc>
+    <lastmod>2026-12-25</lastmod>
     <changefreq>weekly</changefreq>
     <priority>0.7</priority>
   </url>
@@ -44979,7 +44991,7 @@
   </url>
   <url>
     <loc>https://kuroanime-flax.vercel.app/anime/crane-game-girls</loc>
-    <lastmod>2026-12-24</lastmod>
+    <lastmod>2026-12-25</lastmod>
     <changefreq>weekly</changefreq>
     <priority>0.7</priority>
   </url>
@@ -52730,7 +52742,7 @@
     <priority>0.7</priority>
   </url>
   <url>
-    <loc>https://kuroanime-flax.vercel.app/anime/papillon-rose</loc>
+    <loc>https://kuroanime-flax.vercel.app/anime/papillon-rose-1003112</loc>
     <lastmod>2026-11-06</lastmod>
     <changefreq>weekly</changefreq>
     <priority>0.7</priority>
@@ -53986,18 +53998,6 @@
   <url>
     <loc>https://kuroanime-flax.vercel.app/anime/kakurenbo-the-animation</loc>
     <lastmod>2026-11-06</lastmod>
-    <changefreq>weekly</changefreq>
-    <priority>0.7</priority>
-  </url>
-  <url>
-    <loc>https://kuroanime-flax.vercel.app/anime/kimagure-orange-road-tv-pilot</loc>
-    <lastmod>1792406205</lastmod>
-    <changefreq>weekly</changefreq>
-    <priority>0.7</priority>
-  </url>
-  <url>
-    <loc>https://kuroanime-flax.vercel.app/anime/keitai-shoujo</loc>
-    <lastmod>2026-12-17</lastmod>
     <changefreq>weekly</changefreq>
     <priority>0.7</priority>
   </url>
