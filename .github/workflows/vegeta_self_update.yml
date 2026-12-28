@@ -1,0 +1,57 @@
+name: Vegeta Self-Update Agent
+
+on:
+  schedule:
+    # Daily at 03:30 UTC (offset from the 6-hourly auto-scrape)
+    - cron: "30 3 * * *"
+  workflow_dispatch:
+    inputs:
+      full:
+        description: "Force a full universe crawl of every AniList anime"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: vegeta-self-update
+  cancel-in-progress: false
+
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Run Vegeta self-update agent
+        run: |
+          if [ "${{ github.event.inputs.full }}" = "true" ]; then
+            python -u scripts/vegeta_self_update.py --full
+          else
+            python -u scripts/vegeta_self_update.py --days 3
+          fi
+
+      - name: Commit & push learned knowledge
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add api/vegeta_*.json* anime_app/web/api/vegeta_*.json* anime_app/server/vegeta_*.json*
+          if git diff --cached --quiet; then
+            echo "Vegeta already up to date."
+            exit 0
+          fi
+          git commit -m "chore(vegeta): self-update knowledge (new anime, airing, characters)"
+          # The scrape workflow pushes DB files too; rebase onto it (different files, so it merges cleanly).
+          for i in 1 2 3; do
+            git pull --rebase origin main && git push origin HEAD:main && exit 0
+            sleep 5
+          done
+          exit 1

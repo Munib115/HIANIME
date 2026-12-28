@@ -921,6 +921,25 @@ def debug_db():
     return result
 
 
+@router.get("/vegeta/agent-status")
+def vegeta_agent_status():
+    """Public status of Vegeta's autonomous self-update agent (last run, totals, newly learned titles)."""
+    for pth in [
+        os.path.join(CURRENT_DIR, "vegeta_agent_status.json"),
+        os.path.join(PARENT_DIR, "vegeta_agent_status.json"),
+        os.path.join(CURRENT_DIR, "api", "vegeta_agent_status.json"),
+        os.path.join(os.getcwd(), "api", "vegeta_agent_status.json"),
+        os.path.join(os.getcwd(), "anime_app", "web", "api", "vegeta_agent_status.json"),
+    ]:
+        if os.path.exists(pth):
+            try:
+                with open(pth, "r", encoding="utf-8") as f:
+                    return json.load(f)
+            except Exception:
+                continue
+    return {"last_run": None, "note": "Vegeta self-update agent has not reported yet."}
+
+
 @router.get("/stats")
 def stats():
     m_streams = munib_rows("SELECT COUNT(*) AS n FROM streams")
@@ -6428,6 +6447,87 @@ def _vg_auto_browse_prompt_urls(user_msg: str, kb: dict) -> str:
     )
 
 
+def _vg_build_encyclopedia_index(mal_data: dict) -> dict:
+    """Offline index over EVERY anime Vegeta has learned (catalog or not)."""
+    exact: dict = {}
+    titles: list = []
+    for al_id, e in mal_data.items():
+        if not isinstance(e, dict):
+            continue
+        try:
+            aid = int(al_id)
+        except Exception:
+            continue
+        names = [e.get("en"), e.get("ro")] + list(e.get("syn") or [])[:4]
+        for nm in names:
+            n = _normalize_str(nm or "")
+            if len(n) < 2:
+                continue
+            exact.setdefault(n, []).append(aid)
+            titles.append((n, aid))
+    return {"exact": exact, "titles": titles}
+
+
+def _vg_tool_search_encyclopedia(query: str, kb: dict, limit: int = 5) -> dict:
+    """Search Vegeta's offline universe of anime (every AniList title he has learned)."""
+    q = _normalize_str(str(query or "")[:160])
+    mal_all = kb.get("mal_all") or {}
+    idx = kb.get("encyclopedia_index") or {}
+    if len(q) < 2 or not mal_all or not idx:
+        return {"ok": False, "error": "Encyclopedia unavailable or query too short."}
+    limit = max(1, min(int(limit or 5), 10))
+    toks = [t for t in q.split() if t]
+    scores: dict = {}
+    for aid in idx["exact"].get(q, []):
+        scores[aid] = max(scores.get(aid, 0), 100)
+    for n, aid in idx["titles"]:
+        if aid in scores and scores[aid] >= 100:
+            continue
+        if n.startswith(q):
+            sc = 80
+        elif q in n:
+            sc = 65
+        elif len(toks) > 1 and all(t in n for t in toks):
+            sc = 50
+        else:
+            continue
+        if sc > scores.get(aid, 0):
+            scores[aid] = sc
+    if not scores:
+        return {"ok": True, "count": 0, "results": [], "note": "Not in offline encyclopedia; try query_anilist_live or web_search."}
+    ranked = sorted(scores.items(), key=lambda kv: (-kv[1], -int((mal_all.get(str(kv[0])) or {}).get("pop") or 0)))[:limit]
+    by_al = kb.get("by_anilist_id") or {}
+    out = []
+    for aid, sc in ranked:
+        e = mal_all.get(str(aid)) or {}
+        local = by_al.get(aid)
+        chars = [
+            c["n"] + (f" (CV: {c['va']})" if c.get("va") else "")
+            for c in (e.get("ch") or []) if c.get("r") == "M"
+        ][:5]
+        out.append({
+            "anilist_id": aid,
+            "mal_id": e.get("mal"),
+            "title": e.get("en") or e.get("ro"),
+            "romaji": e.get("ro"),
+            "format": e.get("fmt"),
+            "status": e.get("stat"),
+            "episodes": e.get("ep"),
+            "season": f"{e.get('sn') or ''} {e.get('sy') or ''}".strip(),
+            "score_10": e.get("sc"),
+            "studios": e.get("st"),
+            "genres": e.get("gn"),
+            "tags": (e.get("tg") or [])[:8],
+            "main_characters": chars,
+            "synopsis": (e.get("ds") or "")[:420],
+            "trailer": e.get("tr"),
+            "relations": [f"{r.get('t')}: {r.get('n')}" for r in (e.get("rel") or [])[:5]],
+            "on_kuroanime": bool(local),
+            "kuroanime_id": local["anime_id"] if local else None,
+        })
+    return {"ok": True, "count": len(out), "total_known_anime": len(mal_all), "results": out}
+
+
 def _vg_execute_tool(name, args, kb, ctx):
     items = kb["items"]
     by_id = kb["by_id"]
@@ -6442,6 +6542,8 @@ def _vg_execute_tool(name, args, kb, ctx):
         return _vg_tool_read_instagram(args.get("url"))
     elif name == "query_anilist_live":
         return _vg_tool_query_anilist_live(args.get("query"), kb)
+    elif name == "search_anime_encyclopedia":
+        return _vg_tool_search_encyclopedia(args.get("query"), kb, args.get("limit", 5))
     elif name == "search_catalog":
         res = _vg_search(
             items,
@@ -6800,6 +6902,18 @@ _GEMINI_TOOLS_DECLARATIONS = [
             "type": "OBJECT",
             "properties": {
                 "query": {"type": "STRING", "description": "Anime title to query live on AniList"}
+            },
+            "required": ["query"]
+        }
+    },
+    {
+        "name": "search_anime_encyclopedia",
+        "description": "Search Vegeta's offline encyclopedia of EVERY anime he has learned from AniList (including titles that are not on KuroAnime): formats, status, episodes, studios, tags, main characters + seiyuu, synopsis, trailer, sequels/prequels. Fast, no network. Prefer this first; fall back to query_anilist_live / web_search only if it finds nothing.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "query": {"type": "STRING", "description": "Anime title (English, romaji or alias)"},
+                "limit": {"type": "INTEGER", "description": "Max results (1-10, default 5)"}
             },
             "required": ["query"]
         }
@@ -8708,6 +8822,8 @@ def get_vegeta_full_knowledge():
     kb["char_lore_by_key"] = char_lore_by_key
     kb["seiyuu_index"] = seiyuu_index
     kb["mal_knowledge_count"] = len(mal_data)
+    kb["mal_all"] = mal_data
+    kb["encyclopedia_index"] = _vg_build_encyclopedia_index(mal_data)
     kb["char_lore_count"] = len(lore_list)
 
     # Merge Server 3 (Haseeb Server) presence and live counts
@@ -9285,7 +9401,7 @@ YOU ARE AN AGENTIC RESEARCHER WITH A BACKEND BROWSER & TOOLS (very important)
 - Live Web, YouTube & Instagram Agent Tools:
   - read_youtube(url): When the user shares a YouTube link (trailer, edit, AMV, short, review), IMMEDIATELY call read_youtube to inspect title, channel, description, chapters, and spoken transcript, then search_catalog to check if that anime is streamable on KuroAnime!
   - read_instagram(url): When the user shares an Instagram Reel, post, or profile URL, IMMEDIATELY call read_instagram to extract its public caption, hashtags, and mentions, then match any mentioned anime via search_catalog or web_search. If Instagram returns gated=true (private/login wall), say so honestly without guessing.
-  - web_search(query, scope) & browse_url(url): Use web_search (scope='general', 'news', 'wiki', or 'youtube') and follow up with browse_url(url) to visit websites, follow outbound links, verify new season announcements, dates, studios, or read any pasted URL! Use query_anilist_live(query) for real-time airing schedules & upcoming seasons.
+  - web_search(query, scope) & browse_url(url): Use web_search (scope='general', 'news', 'wiki', or 'youtube') and follow up with browse_url(url) to visit websites, follow outbound links, verify new season announcements, dates, studios, or read any pasted URL! Use query_anilist_live(query) for real-time airing schedules & upcoming seasons. Use search_anime_encyclopedia(query) FIRST for any factual question about an anime, film, OVA or its characters: it is your offline memory of every anime on AniList, including titles KuroAnime does not host (say so honestly when a title is not on KuroAnime).
   - Include brief clickable source citations like [YouTube](https://...) or [Anime News Network](https://...) alongside [Watch on KuroAnime](#anime/ID) when citing live external pages.
 - Action tools: play_anime, open_anime_page, add_to_my_list, remove_from_my_list, control_player, navigate. When the user asks you to DO something (play, resume, next episode, switch to dub, add/remove from list, open a page, browse a genre, search), CALL the action tool. Never claim you did something without calling the tool.
 - Batch Library Curation Skill: When the user asks to find/curate multiple shows and put/save/add them into their library or list (e.g. "find 10 romance anime and put them in my library", "add 5 top isekai to my list"), FIRST call search_catalog with the requested genre/filters and limit (up to 30), optionally avoid titles already in the user's My List / Continue Watching, and THEN call add_to_my_list ONCE passing all chosen IDs in anime_ids=[...]. List each added title with its [Watch on KuroAnime](#anime/ID) link!
@@ -9300,7 +9416,7 @@ KUROANIME CATALOG FACTS (live)
 - Server 2 "Munib Server": {s.get('server2_munib_anime', 0)} anime ({s.get('server2_munib_exclusive_anime', 0)} only on Munib Server), {s.get('server2_munib_episodes', 0)} episodes, {s.get('server2_munib_streams', 0)} SUB/DUB streams, {s.get('server2_munib_dub_anime', 0)} anime with English dub
 - Server 3 "Haseeb": {s.get('server3_haseeb_anime', 0)} anime, {s.get('server3_haseeb_episodes', 0)} episodes, {s.get('server3_haseeb_streams', 0)} streams
 - Total streams across all servers: {s.get('total_streams', 0)}
-- Deep AI Training: {s.get('mal_knowledge_count', 0)} MAL/AniList anime dossiers, {s.get('char_lore_count', 0)} character lore & Japanese seiyuu profiles, {s.get('upcoming_tracked', 0)} new 2026 / airing / upcoming 2027+ releases (synced {s.get('upcoming_synced_at') or 'live'})
+- Deep AI Training: {s.get('mal_knowledge_count', 0)} anime in your universal encyclopedia (self-updating daily) and MAL/AniList anime dossiers, {s.get('char_lore_count', 0)} character lore & Japanese seiyuu profiles, {s.get('upcoming_tracked', 0)} new 2026 / airing / upcoming 2027+ releases (synced {s.get('upcoming_synced_at') or 'live'})
 - Currently airing: {s.get('currently_airing', 0)}
 - By format: {types_txt}
 - Anime per genre: {genres_txt}
