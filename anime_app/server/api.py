@@ -4973,41 +4973,98 @@ def _vg_search(items, genres=None, query=None, year_min=None, year_max=None, min
 def _vg_taste(kb, ctx):
     by_id = kb["by_id"]
     ctx = ctx or {}
-    ids = [s.get("anime_id") for s in (ctx.get("continue_watching") or [])]
-    ids += [s.get("anime_id") for s in (ctx.get("my_list") or [])]
-    if ctx.get("current_anime"):
-        ids.append(ctx["current_anime"].get("anime_id"))
-    seen, counts, titles = set(), {}, []
-    for i in ids:
+    weighted_ids = []  # (anime_id, weight, bucket)
+    completed_hist = set()
+    for raw_id in (ctx.get("completed_ids") or []):
         try:
-            i = int(i)
+            completed_hist.add(int(raw_id))
+        except Exception:
+            pass
+    for s in (ctx.get("my_list") or []):
+        st = str(s.get("status") or "plan_to_watch").lower()
+        is_fav = bool(s.get("is_favorite"))
+        if is_fav:
+            w, bucket = 3.0, "favorite"
+        elif st == "completed":
+            w, bucket = 2.0, "completed"
+        elif st == "dropped":
+            w, bucket = -1.5, "dropped"
+        elif st == "watching":
+            w, bucket = 1.5, "watching"
+        else:
+            w, bucket = 0.8, "planned"
+        weighted_ids.append((s.get("anime_id"), w, bucket))
+    for s in (ctx.get("continue_watching") or []):
+        is_comp = bool(s.get("completed"))
+        weighted_ids.append((s.get("anime_id"), 2.0 if is_comp else 1.5, "completed" if is_comp else "watching"))
+    for raw_id in (ctx.get("watch_history_ids") or []):
+        weighted_ids.append((raw_id, 2.0 if raw_id in completed_hist else 1.2, "completed" if raw_id in completed_hist else "watched"))
+    if ctx.get("current_anime"):
+        weighted_ids.append((ctx["current_anime"].get("anime_id"), 1.0, "watching"))
+
+    seen, counts, studio_counts, titles = set(), {}, {}, []
+    favorites, completed, dropped = [], [], []
+    # Keep strongest bucket per anime_id
+    best_by_id = {}
+    for raw_id, w, bucket in weighted_ids:
+        try:
+            i = int(raw_id)
         except Exception:
             continue
-        if i in seen:
-            continue
+        if i not in best_by_id or abs(w) > abs(best_by_id[i][0]) or bucket == "dropped":
+            best_by_id[i] = (w, bucket)
+
+    for i, (w, bucket) in best_by_id.items():
         seen.add(i)
         it = by_id.get(i)
         if not it:
             continue
-        titles.append(_vg_title(it))
+        tname = _vg_title(it)
+        if bucket == "favorite":
+            favorites.append(tname)
+        elif bucket == "completed":
+            completed.append(tname)
+        elif bucket == "dropped":
+            dropped.append(tname)
+        if bucket != "dropped":
+            titles.append(tname)
         for g in _vg_genre_set(it):
-            counts[g] = counts.get(g, 0) + 1
-    top = sorted(counts, key=lambda g: -counts[g])[:4]
-    return {"watched_ids": seen, "top_genres": top, "titles": titles[:10], "genre_counts": counts}
+            counts[g] = counts.get(g, 0.0) + w
+        if w > 0 and it.get("studios") and it.get("studios") != "Unknown Studio":
+            for st_name in str(it["studios"]).split(","):
+                st_clean = st_name.strip().lower()
+                if st_clean:
+                    studio_counts[st_clean] = studio_counts.get(st_clean, 0.0) + w
+
+    pos_counts = {g: round(v, 2) for g, v in counts.items() if v > 0}
+    top = sorted(pos_counts, key=lambda g: -pos_counts[g])[:5]
+    top_studios = sorted(studio_counts, key=lambda s_n: -studio_counts[s_n])[:3]
+    return {
+        "watched_ids": seen,
+        "top_genres": top,
+        "top_studios": top_studios,
+        "titles": titles[:12],
+        "favorites": favorites[:10],
+        "completed": completed[:12],
+        "dropped": dropped[:10],
+        "genre_counts": pos_counts,
+        "studio_counts": studio_counts,
+    }
 
 
-def _vg_personal_recs(kb, ctx, limit=5, genres=None):
+def _vg_personal_recs(kb, ctx, limit=5, genres=None, min_score=7.6):
     t = _vg_taste(kb, ctx)
     weights = dict(t["genre_counts"])
     for g in (genres or []):
-        weights[g] = weights.get(g, 0) + 5
+        weights[g] = weights.get(g, 0) + 5.0
     if not weights:
         return t, []
     by_id = kb["by_id"]
+    studio_weights = t.get("studio_counts") or {}
     watched_bases = {_vg_base(by_id[i]) for i in t["watched_ids"] if i in by_id}
     scored = []
     for it in kb["items"]:
-        if it["anime_id"] in t["watched_ids"] or _vg_is_adult(it) or (it.get("score") or 0) < 7.6:
+        if it["anime_id"] in t["watched_ids"] or _vg_is_adult(it) or (it.get("score") or 0) < min_score:
             continue
         g = _vg_genre_set(it)
         if genres and not any(x in g for x in genres):
@@ -5015,7 +5072,11 @@ def _vg_personal_recs(kb, ctx, limit=5, genres=None):
         w = sum(weights.get(x, 0) for x in g)
         if not w:
             continue
-        s = w / (len(g) + 1) * 3.0 + (it.get("score") or 0) / 10.0 * 2.0 + _vg_math.log10((it.get("popularity") or 0) + 1) / 6.0
+        st_bonus = 0.0
+        if it.get("studios"):
+            for st_name in str(it["studios"]).split(","):
+                st_bonus += min(1.5, studio_weights.get(st_name.strip().lower(), 0.0) * 0.25)
+        s = w / (len(g) + 1) * 3.0 + (it.get("score") or 0) / 10.0 * 2.0 + _vg_math.log10((it.get("popularity") or 0) + 1) / 6.0 + st_bonus
         scored.append((s, it))
     scored.sort(key=lambda x: x[0], reverse=True)
     return t, _vg_dedupe((it for _, it in scored), limit, exclude_bases=watched_bases)
@@ -6609,7 +6670,40 @@ def _vg_execute_tool(name, args, kb, ctx):
         }
     elif name == "get_user_profile":
         t = _vg_taste(kb, ctx)
-        return {"watched_titles": t["titles"], "top_genres": t["top_genres"]}
+        return {
+            "watched_titles": t["titles"],
+            "favorites": t.get("favorites", []),
+            "completed": t.get("completed", []),
+            "dropped": t.get("dropped", []),
+            "top_genres": t["top_genres"],
+            "top_studios": t.get("top_studios", []),
+            "watched_count": len(t["watched_ids"]),
+        }
+    elif name == "recommend_for_user":
+        raw_genres = args.get("genres")
+        g_list = None
+        if isinstance(raw_genres, list):
+            g_list = [str(g).strip().lower() for g in raw_genres if str(g).strip()]
+        elif isinstance(raw_genres, str) and raw_genres.strip():
+            g_list = [g.strip().lower() for g in raw_genres.split(",") if g.strip()]
+        lim = max(1, min(int(args.get("limit") or 6), 12))
+        min_sc = float(args.get("min_score") or 7.5)
+        t, picks = _vg_personal_recs(kb, ctx, limit=lim, genres=g_list, min_score=min_sc)
+        if not picks:
+            picks = _vg_search(
+                items,
+                genres=g_list,
+                min_score=min_sc,
+                sort="popularity",
+                limit=lim,
+                exclude_ids=t["watched_ids"],
+            )
+        return {
+            "top_genres": t["top_genres"],
+            "favorites": t.get("favorites", [])[:5],
+            "excluded_watched_count": len(t["watched_ids"]),
+            "results": [_vg_card(it, syn_len=160) for it in picks],
+        }
     elif name == "play_anime":
         aid = args.get("anime_id")
         it = by_id.get(int(aid)) if aid else None
@@ -6772,10 +6866,22 @@ _GEMINI_TOOLS_DECLARATIONS = [
     },
     {
         "name": "get_user_profile",
-        "description": "Get the user's continue watching history, saved watchlist, and taste preferences.",
+        "description": "Get the user's continue watching history, saved watchlist, favorites, completed/dropped shows, and taste preferences.",
         "parameters": {
             "type": "OBJECT",
             "properties": {}
+        }
+    },
+    {
+        "name": "recommend_for_user",
+        "description": "Generate personalized anime recommendations tailored to the user's watch history, favorites, completed shows, and studio/genre taste, automatically excluding shows they already watched or dropped.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "genres": {"type": "ARRAY", "items": {"type": "STRING"}, "description": "Optional genre filter(s) to focus recommendations on"},
+                "min_score": {"type": "NUMBER", "description": "Minimum score on 10-point scale (default 7.5)"},
+                "limit": {"type": "INTEGER", "description": "Number of recommendations (1-12, default 6)"}
+            }
         }
     },
     {
@@ -9374,6 +9480,15 @@ def _vegeta_system_prompt(kb, context, user_context=None):
             watch_ctx_lines.append(f"- User's Continue Watching history: {', '.join(cw_strs)}")
         if user_context.get("library_count"):
             watch_ctx_lines.append(f"- Saved in My List: {user_context.get('library_count')} anime")
+        taste = _vg_taste(kb, user_context)
+        if taste.get("top_genres"):
+            watch_ctx_lines.append(f"- Detected top genres: {', '.join(taste['top_genres'])}")
+        if taste.get("favorites"):
+            watch_ctx_lines.append(f"- Favorites: {', '.join(taste['favorites'][:5])}")
+        if taste.get("completed"):
+            watch_ctx_lines.append(f"- Completed: {', '.join(taste['completed'][:6])}")
+        if taste.get("dropped"):
+            watch_ctx_lines.append(f"- Dropped (avoid similar / never recommend): {', '.join(taste['dropped'][:5])}")
 
     watch_ctx_block = ""
     if watch_ctx_lines:
@@ -9397,7 +9512,7 @@ ACCURACY RULES (very important)
 - Use simple Markdown: short paragraphs, **bold**, "- " bullet lists, and "## Title" headings only for multi-anime lists. No emojis spam, no tables.
 
 YOU ARE AN AGENTIC RESEARCHER WITH A BACKEND BROWSER & TOOLS (very important)
-- Catalog tools: search_catalog, get_anime_details, find_similar_anime, identify_anime_from_description, get_user_profile. Use them BEFORE stating catalog facts, recommending, comparing, or answering "what should I watch". Chain multiple calls if needed.
+- Catalog tools: search_catalog, get_anime_details, find_similar_anime, identify_anime_from_description, get_user_profile, recommend_for_user. Use them BEFORE stating catalog facts, recommending, comparing, or answering "what should I watch". For personalized recommendations ("what should I watch next?", "based on my taste"), call recommend_for_user (and get_user_profile if needed) so you automatically exclude shows they already watched or dropped. Chain multiple calls if needed.
 - Live Web, YouTube & Instagram Agent Tools:
   - read_youtube(url): When the user shares a YouTube link (trailer, edit, AMV, short, review), IMMEDIATELY call read_youtube to inspect title, channel, description, chapters, and spoken transcript, then search_catalog to check if that anime is streamable on KuroAnime!
   - read_instagram(url): When the user shares an Instagram Reel, post, or profile URL, IMMEDIATELY call read_instagram to extract its public caption, hashtags, and mentions, then match any mentioned anime via search_catalog or web_search. If Instagram returns gated=true (private/login wall), say so honestly without guessing.

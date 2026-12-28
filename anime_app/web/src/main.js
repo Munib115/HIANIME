@@ -7386,22 +7386,34 @@ document.addEventListener('DOMContentLoaded', () => {
         : (state.activeEpisodeIndex + 1)
     } : null;
 
-    const continueWatching = (state.history || []).slice(0, 6).map(h => ({
+    const continueWatching = (state.history || []).slice(0, 12).map(h => ({
       anime_id: h.anime_id,
       title: h.title,
       episode: h.episode_number,
       progress_sec: Math.round(h.currentTime || 0),
-      duration_sec: Math.round(h.duration || 0)
+      duration_sec: Math.round(h.duration || 0),
+      completed: Boolean(h.completed || (h.duration > 0 && (h.currentTime / h.duration) >= 0.85))
     }));
 
-    const mySavedList = (state.watchlist || []).slice(0, 80).map(w => ({
+    const watchHistoryIds = (state.history || []).slice(0, 250).map(h => Number(h.anime_id)).filter(Boolean);
+    const completedHistoryIds = (state.history || [])
+      .filter(h => h.completed || (h.duration > 0 && (h.currentTime / h.duration) >= 0.85))
+      .slice(0, 200)
+      .map(h => Number(h.anime_id))
+      .filter(Boolean);
+
+    const mySavedList = (state.watchlist || []).slice(0, 120).map(w => ({
       anime_id: w.anime_id,
-      title: w.title
+      title: w.title,
+      status: w.status || 'plan_to_watch',
+      is_favorite: Boolean(w.is_favorite)
     }));
 
     const userContext = {
       current_anime: currentAnime,
       continue_watching: continueWatching,
+      watch_history_ids: watchHistoryIds,
+      completed_ids: completedHistoryIds,
       my_list: mySavedList,
       library_count: (state.watchlist || []).length,
       current_view: getActiveViewId()
