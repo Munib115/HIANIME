@@ -3554,6 +3554,49 @@ input::-ms-reveal {
   display: block;
 }
 
+.server-chip-dot.is-healthy {
+  display: block;
+  background: #22c55e;
+  box-shadow: 0 0 6px rgba(34, 197, 94, 0.55);
+}
+
+.server-chip-dot.is-warn {
+  display: block;
+  background: #f59e0b;
+}
+
+.server-chip-dot.is-degraded {
+  display: block;
+  background: #ef4444;
+  opacity: 0.85;
+}
+
+.airing-countdown-banner {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  margin-top: 10px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.3);
+}
+
+.airing-countdown-banner svg {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+}
+
+.airing-countdown-banner.is-aired {
+  color: #86efac;
+  background: rgba(34, 197, 94, 0.12);
+  border-color: rgba(34, 197, 94, 0.32);
+}
+
 .server-chip:hover:not(.active) {
   border-color: rgba(255, 255, 255, 0.18);
   color: var(--text-primary);

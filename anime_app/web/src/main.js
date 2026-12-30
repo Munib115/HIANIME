@@ -3855,6 +3855,12 @@ async function openAnimeDetail(animeIdOrSlug, autoPlayFirst = false, startEpInde
               <span class="badge-eps">${anime.type || 'TV'}</span>
               <span class="badge-eps">${anime.season_year || anime.premiered || ''}</span>
             </div>
+            ${anime.next_airing && anime.next_airing.airing_at ? `
+              <div class="airing-countdown-banner ${anime.next_airing.just_aired ? 'is-aired' : ''}" id="detail-airing-countdown" data-airing-at="${Number(anime.next_airing.airing_at)}" data-airing-ep="${Number(anime.next_airing.episode || 0)}">
+                <i data-lucide="clock"></i>
+                <span class="airing-countdown-text">${formatAiringCountdownText(anime.next_airing.episode, anime.next_airing.airing_at)}</span>
+              </div>
+            ` : ''}
           </div>
         </div>
 
@@ -4516,6 +4522,97 @@ function syncAudioLanguageUI(type) {
   }
 }
 
+// ─── Smart Server Health Tracking & Failover ────────────────────────
+const SERVER_HEALTH_KEY = 'kuro_server_health_v1';
+const SERVER_COOLDOWN_MS = 3 * 60 * 1000; // 3-minute cooldown after consecutive failures
+
+function _loadServerHealth() {
+  try {
+    return JSON.parse(localStorage.getItem(SERVER_HEALTH_KEY) || '{}') || {};
+  } catch {
+    return {};
+  }
+}
+
+function _saveServerHealth(map) {
+  try {
+    localStorage.setItem(SERVER_HEALTH_KEY, JSON.stringify(map));
+  } catch {}
+}
+
+function recordServerHealth(serverName, ok, loadMs = 0) {
+  if (!serverName) return;
+  const key = String(serverName).trim();
+  const map = _loadServerHealth();
+  const cur = map[key] || { ok: 0, fail: 0, streakFail: 0, avgMs: 0, lastOkAt: 0, lastFailAt: 0, cooldownUntil: 0 };
+  const now = Date.now();
+  if (ok) {
+    cur.ok += 1;
+    cur.streakFail = 0;
+    cur.lastOkAt = now;
+    cur.cooldownUntil = 0;
+    if (loadMs > 0) {
+      cur.avgMs = cur.avgMs ? Math.round(cur.avgMs * 0.7 + loadMs * 0.3) : Math.round(loadMs);
+    }
+  } else {
+    cur.fail += 1;
+    cur.streakFail = (cur.streakFail || 0) + 1;
+    cur.lastFailAt = now;
+    if (cur.streakFail >= 2) {
+      cur.cooldownUntil = now + SERVER_COOLDOWN_MS;
+    }
+  }
+  map[key] = cur;
+  _saveServerHealth(map);
+}
+
+function getServerHealthInfo(serverName) {
+  if (!serverName) return { status: 'unknown', label: 'Untested', avgMs: 0 };
+  const rec = _loadServerHealth()[String(serverName).trim()];
+  if (!rec) return { status: 'unknown', label: 'Ready', avgMs: 0 };
+  const now = Date.now();
+  if (rec.cooldownUntil && rec.cooldownUntil > now) {
+    const leftSec = Math.ceil((rec.cooldownUntil - now) / 1000);
+    return { status: 'degraded', label: `Degraded (cooldown ${leftSec}s)`, avgMs: rec.avgMs || 0 };
+  }
+  if (rec.ok > 0 && rec.streakFail === 0) {
+    const speedTxt = rec.avgMs ? ` • ~${rec.avgMs}ms` : '';
+    return { status: 'healthy', label: `Healthy${speedTxt}`, avgMs: rec.avgMs || 0 };
+  }
+  if (rec.streakFail > 0) {
+    return { status: 'warn', label: 'Recent error — auto-failover ready', avgMs: rec.avgMs || 0 };
+  }
+  return { status: 'unknown', label: 'Ready', avgMs: 0 };
+}
+
+function pickBestServerIndex(list, failedSet = new Set()) {
+  if (!Array.isArray(list) || !list.length) return -1;
+  const now = Date.now();
+  const healthMap = _loadServerHealth();
+  let bestIdx = -1;
+  let bestScore = -1e9;
+  list.forEach((s, idx) => {
+    if (!s?.embed_url || failedSet.has(s.embed_url)) return;
+    const name = String(s.server_name || '').trim();
+    const rec = healthMap[name];
+    let score = 0;
+    if (state.preferredServerName && name === state.preferredServerName) score += 25;
+    if (rec) {
+      if (rec.cooldownUntil && rec.cooldownUntil > now) score -= 100;
+      else if (rec.streakFail > 0) score -= 30 * rec.streakFail;
+      if (rec.ok > 0 && rec.streakFail === 0) score += 15;
+      if (rec.avgMs > 0) score -= Math.min(10, rec.avgMs / 500);
+    }
+    // Slight deterministic tiebreaker toward original order (ZokoAnime -> Munib -> Haseeb)
+    score -= idx * 0.5;
+    if (score > bestScore) {
+      bestScore = score;
+      bestIdx = idx;
+    }
+  });
+  return bestIdx;
+}
+
 function renderServerChips() {
   const chipsContainer = document.getElementById('player-server-chips');
   if (!chipsContainer) return;
@@ -4528,8 +4625,12 @@ function renderServerChips() {
 
   if (state.preferredServerName) {
     const prefIdx = list.findIndex(s => s.server_name === state.preferredServerName);
-    if (prefIdx !== -1) {
+    const prefInfo = prefIdx !== -1 ? getServerHealthInfo(list[prefIdx].server_name) : null;
+    if (prefIdx !== -1 && prefInfo?.status !== 'degraded') {
       state.activeServerIndex = prefIdx;
+    } else if (prefInfo?.status === 'degraded') {
+      const smartIdx = pickBestServerIndex(list, state.failedServerUrls || new Set());
+      if (smartIdx !== -1) state.activeServerIndex = smartIdx;
     }
   }
 
@@ -4537,12 +4638,16 @@ function renderServerChips() {
     state.activeServerIndex = 0;
   }
 
-  chipsContainer.innerHTML = list.map((s, idx) => `
-    <button class="server-chip ${idx === state.activeServerIndex ? 'active' : ''}" data-sidx="${idx}" data-server="${(s.server_name || '').toLowerCase().replace(/\s+/g, '-')}">
-      <span class="server-chip-dot"></span>
+  chipsContainer.innerHTML = list.map((s, idx) => {
+    const hInfo = getServerHealthInfo(s.server_name);
+    const dotCls = hInfo.status === 'healthy' ? 'is-healthy' : (hInfo.status === 'degraded' ? 'is-degraded' : (hInfo.status === 'warn' ? 'is-warn' : ''));
+    const titleAttr = `${s.server_name || 'Server'} — ${hInfo.label}`;
+    return `
+    <button class="server-chip ${idx === state.activeServerIndex ? 'active' : ''}" data-sidx="${idx}" data-server="${(s.server_name || '').toLowerCase().replace(/\s+/g, '-')}" title="${escapeHtmlText(titleAttr)}">
+      <span class="server-chip-dot ${dotCls}"></span>
       <span class="server-chip-name">${s.server_name || 'Server ' + (idx + 1)}</span>
-    </button>
-  `).join('');
+    </button>`;
+  }).join('');
 
   chipsContainer.querySelectorAll('.server-chip').forEach(btn => {
     btn.addEventListener('click', () => {
@@ -4690,17 +4795,26 @@ function loadStreamIntoPlayer(targetTime = 0) {
       }
     },
     onPrefetchNext: () => prefetchNextEpisodeStream(),
+    onStreamHealth: ({ embedUrl, ok, loadMs }) => {
+      const list = state.currentStreams?.[state.activeAudioType] || [];
+      const srv = list.find(s => s?.embed_url === embedUrl) || list[state.activeServerIndex];
+      if (srv?.server_name) {
+        recordServerHealth(srv.server_name, Boolean(ok), loadMs || 0);
+        renderServerChips();
+      }
+    },
     onServerFallback: (failedUrl, resumeTime = 0) => {
       const list = state.currentStreams?.[state.activeAudioType] || [];
       if (!state.failedServerUrls) state.failedServerUrls = new Set();
       if (failedUrl) state.failedServerUrls.add(failedUrl);
-      const prevSrv = list[state.activeServerIndex];
-      const nextIdx = list.findIndex(s => s?.embed_url && !state.failedServerUrls.has(s.embed_url));
+      const prevSrv = list.find(s => s?.embed_url === failedUrl) || list[state.activeServerIndex];
+      if (prevSrv?.server_name) recordServerHealth(prevSrv.server_name, false);
+      const nextIdx = pickBestServerIndex(list, state.failedServerUrls);
       if (nextIdx === -1) return false;
       state.activeServerIndex = nextIdx;
       renderServerChips();
       const nextSrv = list[nextIdx];
-      showToast(`${prevSrv?.server_name || 'Primary server'} unavailable — switched to ${nextSrv?.server_name || 'backup server'}`);
+      showToast(`${prevSrv?.server_name || 'Primary server'} unavailable — auto-switched to ${nextSrv?.server_name || 'backup server'}`);
       loadStreamIntoPlayer(resumeTime || 0);
       return true;
     },
@@ -5703,10 +5817,105 @@ function renderWatchlist() {
   refreshIcons();
 }
 
+// ─── Airing Release Countdown & Watchlist Notifications ─────────────
+let _detailCountdownTimer = null;
+const NOTIFIED_EPS_KEY = 'kuro_notified_episodes_v1';
+
+function formatAiringCountdownText(episode, airingAtSec) {
+  const ep = Number(episode || 0);
+  const targetMs = Number(airingAtSec || 0) * 1000;
+  const diffSec = Math.floor((targetMs - Date.now()) / 1000);
+  if (diffSec <= 0) {
+    return `Episode ${ep} just aired!`;
+  }
+  const days = Math.floor(diffSec / 86400);
+  const hrs = Math.floor((diffSec % 86400) / 3600);
+  const mins = Math.floor((diffSec % 3600) / 60);
+  const secs = diffSec % 60;
+  if (days > 0) return `Ep ${ep} airs in ${days}d ${hrs}h ${mins}m`;
+  if (hrs > 0) return `Ep ${ep} airs in ${hrs}h ${mins}m ${secs}s`;
+  return `Ep ${ep} airs in ${mins}m ${secs}s`;
+}
+
+function startDetailAiringCountdown() {
+  if (_detailCountdownTimer) {
+    clearInterval(_detailCountdownTimer);
+    _detailCountdownTimer = null;
+  }
+  const el = document.getElementById('detail-airing-countdown');
+  if (!el) return;
+  const airingAt = Number(el.dataset.airingAt || 0);
+  const ep = Number(el.dataset.airingEp || 0);
+  if (!airingAt) return;
+  const txtEl = el.querySelector('.airing-countdown-text');
+  const tick = () => {
+    if (!document.body.contains(el)) {
+      clearInterval(_detailCountdownTimer);
+      _detailCountdownTimer = null;
+      return;
+    }
+    if (txtEl) txtEl.textContent = formatAiringCountdownText(ep, airingAt);
+    if (airingAt * 1000 <= Date.now()) {
+      el.classList.add('is-aired');
+      clearInterval(_detailCountdownTimer);
+      _detailCountdownTimer = null;
+    }
+  };
+  tick();
+  if (airingAt * 1000 > Date.now()) {
+    _detailCountdownTimer = setInterval(tick, 1000);
+  }
+}
+
+async function checkWatchlistAiringNotifications() {
+  const list = state.watchlist || [];
+  if (!list.length) return;
+  const ids = list.map(w => Number(w.anime_id)).filter(Boolean).slice(0, 120);
+  if (!ids.length) return;
+  try {
+    const res = await fetch(`${API_BASE}/airing/watchlist-check`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ anime_ids: ids })
+    });
+    if (!res.ok) return;
+    const data = await res.json();
+    const items = Array.isArray(data?.items) ? data.items : [];
+    let seen = {};
+    try { seen = JSON.parse(localStorage.getItem(NOTIFIED_EPS_KEY) || '{}') || {}; } catch {}
+    let shown = 0;
+    for (const it of items) {
+      if (!it.just_aired) continue;
+      const key = `${it.anime_id}:${it.episode}`;
+      if (seen[key]) continue;
+      seen[key] = Date.now();
+      if (shown < 2) {
+        showToast(`New episode dropped: ${it.title} — Ep ${it.episode}`);
+        if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+          try {
+            new Notification('KuroAnime — New Episode', {
+              body: `${it.title} Episode ${it.episode} is now airing!`,
+              icon: it.poster || '/favicon.svg'
+            });
+          } catch {}
+        }
+        shown += 1;
+      }
+    }
+    try {
+      // Keep only the latest 100 notified keys
+      const entries = Object.entries(seen).sort((a, b) => b[1] - a[1]).slice(0, 100);
+      localStorage.setItem(NOTIFIED_EPS_KEY, JSON.stringify(Object.fromEntries(entries)));
+    } catch {}
+  } catch {}
+}
+
 // ─── Global Event Listeners & App Mount ─────────────────────────────
 document.addEventListener('DOMContentLoaded', () => {
   mountAnimatedNavIcons();
   _getFlightStage();
+  setTimeout(() => checkWatchlistAiringNotifications(), 4000);
+  setInterval(() => checkWatchlistAiringNotifications(), 10 * 60 * 1000);
   // Navigation Tabs (Mobile & Desktop)
   document.querySelectorAll('.tab-item').forEach(btn => {
     btn.addEventListener('click', () => switchTab(btn.dataset.tab));

@@ -1211,6 +1211,122 @@ def resolve_trailer_id(anilist_id=None, title=None, alt_titles=None):
     return None
 
 
+_AIRING_INDEX_CACHE: dict | None = None
+
+
+def _load_airing_index() -> dict:
+    """Lazy-load {anilist_id_int: {ep, at}} from vegeta_mal_knowledge.json.gz for fast countdown lookups."""
+    global _AIRING_INDEX_CACHE
+    if _AIRING_INDEX_CACHE is not None:
+        return _AIRING_INDEX_CACHE
+    idx: dict[int, dict] = {}
+    import gzip as _gz
+    for path in (
+        os.path.join(CURRENT_DIR, "vegeta_mal_knowledge.json.gz"),
+        os.path.join(PARENT_DIR, "vegeta_mal_knowledge.json.gz"),
+        os.path.join(CURRENT_DIR, "api", "vegeta_mal_knowledge.json.gz"),
+        os.path.join(os.getcwd(), "api", "vegeta_mal_knowledge.json.gz"),
+        os.path.join(os.getcwd(), "anime_app", "web", "api", "vegeta_mal_knowledge.json.gz"),
+    ):
+        if not os.path.exists(path):
+            continue
+        try:
+            with _gz.open(path, "rb") as f:
+                data = json.loads(f.read().decode("utf-8"))
+            if isinstance(data, dict):
+                for al_key, entry in data.items():
+                    if not isinstance(entry, dict):
+                        continue
+                    nxt = entry.get("nxt")
+                    if not isinstance(nxt, dict):
+                        continue
+                    ep = nxt.get("ep") or nxt.get("episode")
+                    at = nxt.get("at") or nxt.get("airingAt")
+                    if ep and at:
+                        try:
+                            idx[int(al_key)] = {"ep": int(ep), "at": int(at)}
+                        except (ValueError, TypeError):
+                            pass
+            break
+        except Exception as e:
+            print(f"[AiringIndex] load error ({path}): {e}")
+    _AIRING_INDEX_CACHE = idx
+    return idx
+
+
+def _lookup_next_airing(anilist_id) -> dict | None:
+    if not anilist_id:
+        return None
+    try:
+        al_int = int(anilist_id)
+    except (ValueError, TypeError):
+        return None
+    rec = _load_airing_index().get(al_int)
+    if not rec:
+        return None
+    now = int(_time.time())
+    at = int(rec["at"])
+    # Return upcoming episodes OR episodes that aired within the last 24 hours
+    if at < now - 86400:
+        return None
+    return {
+        "episode": int(rec["ep"]),
+        "airing_at": at,
+        "time_until": at - now,
+        "just_aired": at <= now,
+    }
+
+
+@router.post("/airing/watchlist-check")
+async def airing_watchlist_check(req: Request):
+    """Return upcoming or recently-aired episode countdowns for a user's watchlisted anime_ids."""
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    raw_ids = body.get("anime_ids") or []
+    clean_ids = []
+    for x in raw_ids[:150]:
+        try:
+            xi = int(x)
+            if xi > 0:
+                clean_ids.append(xi)
+        except (ValueError, TypeError):
+            pass
+    if not clean_ids:
+        return {"items": []}
+
+    q = ",".join("?" for _ in clean_ids)
+    meta_by_id: dict[int, dict] = {}
+    for r in rows(f"SELECT anime_id, anilist_id, title, title_english, poster_large, poster_url FROM anime WHERE anime_id IN ({q})", clean_ids):
+        meta_by_id[int(r["anime_id"])] = r
+    missing = [i for i in clean_ids if i not in meta_by_id]
+    if missing:
+        mq = ",".join("?" for _ in missing)
+        for r in munib_rows(f"SELECT anime_id, anilist_id, title, title_english, poster_large, poster_url FROM anime WHERE anime_id IN ({mq})", missing):
+            meta_by_id[int(r["anime_id"])] = r
+
+    results = []
+    for aid in clean_ids:
+        m = meta_by_id.get(aid)
+        if not m:
+            continue
+        nxt = _lookup_next_airing(m.get("anilist_id"))
+        if not nxt:
+            continue
+        results.append({
+            "anime_id": aid,
+            "title": m.get("title_english") or m.get("title") or "Anime",
+            "poster": m.get("poster_large") or m.get("poster_url") or "",
+            "episode": nxt["episode"],
+            "airing_at": nxt["airing_at"],
+            "time_until": nxt["time_until"],
+            "just_aired": nxt["just_aired"],
+        })
+    results.sort(key=lambda x: x["airing_at"])
+    return {"items": results}
+
+
 @router.get("/anime/{anime_ident}")
 def anime_detail(anime_ident: str):
     anime_id = _resolve_anime_id(anime_ident)
@@ -1228,6 +1344,9 @@ def anime_detail(anime_ident: str):
         if tid:
             a["trailer_id"] = tid
             a["trailer_site"] = tsite or "youtube"
+        nxt = _lookup_next_airing(a.get("anilist_id"))
+        if nxt:
+            a["next_airing"] = nxt
         return a
     a["poster"] = a.get("poster_large") or a.get("poster_url")
     a["seasons"] = rows("""
@@ -1244,6 +1363,9 @@ def anime_detail(anime_ident: str):
     if tid:
         a["trailer_id"] = tid
         a["trailer_site"] = tsite or "youtube"
+    nxt = _lookup_next_airing(a.get("anilist_id"))
+    if nxt:
+        a["next_airing"] = nxt
     a.pop("seasons_json", None)
     return a
 

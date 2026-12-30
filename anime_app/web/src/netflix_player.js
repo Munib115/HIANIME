@@ -164,8 +164,10 @@ export class NetflixPlayer {
     this.onSwitchAudio = options.onSwitchAudio || (() => {});
     this.onPrefetchNext = options.onPrefetchNext || null;
     this.onServerFallback = options.onServerFallback || null;
+    this.onStreamHealth = options.onStreamHealth || null;
     this.onToast = options.onToast || (() => {});
     this.onProgress = options.onProgress || null;
+    this._resolveStartMs = 0;
 
     this.hls = null;
     this.video = null;
@@ -1364,6 +1366,7 @@ export class NetflixPlayer {
     const ctrl = new AbortController();
     this._resolveAbortCtrl = ctrl;
     const seq = ++this._resolveSeq;
+    this._resolveStartMs = performance.now ? performance.now() : Date.now();
 
     if (!bypassCache && _clientResolveCache.has(this.embedUrl)) {
       this.setLoader(true, 'Starting stream...');
@@ -1389,6 +1392,9 @@ export class NetflixPlayer {
     } catch (err) {
       if (err?.name === 'AbortError' || this.isDestroyed || seq !== this._resolveSeq) return;
       console.warn('[NetflixPlayer] Direct stream resolve failed:', err);
+      if (typeof this.onStreamHealth === 'function') {
+        try { this.onStreamHealth({ embedUrl: this.embedUrl, ok: false, reason: 'resolve_failed' }); } catch {}
+      }
       const curTime = this.getCurrentTime();
       if (!bypassCache && typeof this.onServerFallback === 'function') {
         try {
@@ -1402,6 +1408,9 @@ export class NetflixPlayer {
 
   async _handleFatalStreamFailure() {
     if (this.isDestroyed) return;
+    if (typeof this.onStreamHealth === 'function') {
+      try { this.onStreamHealth({ embedUrl: this.embedUrl, ok: false, reason: 'fatal_error' }); } catch {}
+    }
     const curTime = this.getCurrentTime();
     if (typeof this.onServerFallback === 'function') {
       try {
@@ -1468,6 +1477,11 @@ export class NetflixPlayer {
 
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
         if (this.isDestroyed) return;
+        if (typeof this.onStreamHealth === 'function') {
+          const nowMs = performance.now ? performance.now() : Date.now();
+          const loadMs = this._resolveStartMs ? Math.max(0, Math.round(nowMs - this._resolveStartMs)) : 0;
+          try { this.onStreamHealth({ embedUrl: this.embedUrl, ok: true, loadMs }); } catch {}
+        }
         if (pinnedHeight && Array.isArray(hls.levels) && hls.levels.length > 1) {
           const lvlIdx = hls.levels.findIndex(l => Number(l.height) === Number(pinnedHeight));
           if (lvlIdx !== -1) {
