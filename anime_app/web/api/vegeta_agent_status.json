@@ -1,24 +1,11 @@
 {
- "last_run": "2026-12-30 11:01 UTC",
+ "last_run": "2026-12-31 11:23 UTC",
  "mode": "incremental",
- "seconds": 281.1,
+ "seconds": 327.0,
  "anime_known": 22802,
  "characters_known": 6037,
  "upcoming_tracked": 601,
- "newly_learned": [
-  {
-   "id": 221808,
-   "title": "SALON de MONDE PILOT",
-   "fmt": "ONA",
-   "year": 2026
-  },
-  {
-   "id": 221794,
-   "title": "Battle Spirits [Re] Zekkai no Kuu Part 2",
-   "fmt": "TV",
-   "year": 2027
-  }
- ],
+ "newly_learned": [],
  "history": [
   {
    "at": "2026-12-28 16:26 UTC",
@@ -36,6 +23,12 @@
    "at": "2026-12-30 11:01 UTC",
    "mode": "incremental",
    "added": 2,
+   "total": 22802
+  },
+  {
+   "at": "2026-12-31 11:23 UTC",
+   "mode": "incremental",
+   "added": 0,
    "total": 22802
   }
  ]
