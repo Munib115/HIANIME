@@ -284,13 +284,13 @@
     <priority>0.8</priority>
   </url>
   <url>
-    <loc>https://kuroanime-flax.vercel.app/genre/anthropomorphic</loc>
+    <loc>https://kuroanime-flax.vercel.app/genre/vampire</loc>
     <lastmod>2026-12-31</lastmod>
     <changefreq>weekly</changefreq>
     <priority>0.8</priority>
   </url>
   <url>
-    <loc>https://kuroanime-flax.vercel.app/genre/vampire</loc>
+    <loc>https://kuroanime-flax.vercel.app/genre/anthropomorphic</loc>
     <lastmod>2026-12-31</lastmod>
     <changefreq>weekly</changefreq>
     <priority>0.8</priority>
