@@ -2,6 +2,12 @@
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
   <!-- Anime Detail Pages Part 2 -->
   <url>
+    <loc>https://kuroanime-flax.vercel.app/anime/high-school-kimengumi</loc>
+    <lastmod>2026-12-08</lastmod>
+    <changefreq>weekly</changefreq>
+    <priority>0.7</priority>
+  </url>
+  <url>
     <loc>https://kuroanime-flax.vercel.app/anime/ecchi-na-shintai-sokutei-anime-edition</loc>
     <lastmod>2026-11-06</lastmod>
     <changefreq>weekly</changefreq>
@@ -1719,7 +1725,7 @@
   </url>
   <url>
     <loc>https://kuroanime-flax.vercel.app/anime/ginsoukikou-ordian</loc>
-    <lastmod>2026-11-06</lastmod>
+    <lastmod>2027-01-01</lastmod>
     <changefreq>weekly</changefreq>
     <priority>0.7</priority>
   </url>
@@ -6039,7 +6045,7 @@
   </url>
   <url>
     <loc>https://kuroanime-flax.vercel.app/anime/kyojin-no-hoshi</loc>
-    <lastmod>2026-12-20</lastmod>
+    <lastmod>2027-01-01</lastmod>
     <changefreq>weekly</changefreq>
     <priority>0.7</priority>
   </url>
@@ -6076,6 +6082,12 @@
   <url>
     <loc>https://kuroanime-flax.vercel.app/anime/moyashimon-kin-gekijou-deluxe</loc>
     <lastmod>2026-11-06</lastmod>
+    <changefreq>weekly</changefreq>
+    <priority>0.7</priority>
+  </url>
+  <url>
+    <loc>https://kuroanime-flax.vercel.app/anime/amada-anime-series-super-mario-brothers</loc>
+    <lastmod>2027-01-01</lastmod>
     <changefreq>weekly</changefreq>
     <priority>0.7</priority>
   </url>
@@ -6280,6 +6292,12 @@
   <url>
     <loc>https://kuroanime-flax.vercel.app/anime/umi-monogatari-faithful-hearts</loc>
     <lastmod>2026-12-21</lastmod>
+    <changefreq>weekly</changefreq>
+    <priority>0.7</priority>
+  </url>
+  <url>
+    <loc>https://kuroanime-flax.vercel.app/anime/spooky-kitaro</loc>
+    <lastmod>2027-01-01</lastmod>
     <changefreq>weekly</changefreq>
     <priority>0.7</priority>
   </url>
@@ -8054,6 +8072,12 @@
     <priority>0.7</priority>
   </url>
   <url>
+    <loc>https://kuroanime-flax.vercel.app/anime/black-jack-final</loc>
+    <lastmod>2027-01-01</lastmod>
+    <changefreq>weekly</changefreq>
+    <priority>0.7</priority>
+  </url>
+  <url>
     <loc>https://kuroanime-flax.vercel.app/anime/hajimari-no-sokudo</loc>
     <lastmod>2026-12-20</lastmod>
     <changefreq>weekly</changefreq>
@@ -8667,7 +8691,7 @@
   </url>
   <url>
     <loc>https://kuroanime-flax.vercel.app/anime/cardfight-vanguard-divinez-deluxe-arc</loc>
-    <lastmod>2026-11-17</lastmod>
+    <lastmod>2027-01-01</lastmod>
     <changefreq>weekly</changefreq>
     <priority>0.7</priority>
   </url>
@@ -9136,6 +9160,12 @@
   <url>
     <loc>https://kuroanime-flax.vercel.app/anime/sd-gundam-world-sangoku-soketsuden-1108041</loc>
     <lastmod>2026-11-06</lastmod>
+    <changefreq>weekly</changefreq>
+    <priority>0.7</priority>
+  </url>
+  <url>
+    <loc>https://kuroanime-flax.vercel.app/anime/huo-wang</loc>
+    <lastmod>2027-01-01</lastmod>
     <changefreq>weekly</changefreq>
     <priority>0.7</priority>
   </url>
@@ -11198,6 +11228,12 @@
     <priority>0.7</priority>
   </url>
   <url>
+    <loc>https://kuroanime-flax.vercel.app/anime/gegege-no-kitarou-1985</loc>
+    <lastmod>2027-01-01</lastmod>
+    <changefreq>weekly</changefreq>
+    <priority>0.7</priority>
+  </url>
+  <url>
     <loc>https://kuroanime-flax.vercel.app/anime/spelunker-is-a-teacher-1010406</loc>
     <lastmod>2026-11-06</lastmod>
     <changefreq>weekly</changefreq>
@@ -11535,7 +11571,7 @@
   </url>
   <url>
     <loc>https://kuroanime-flax.vercel.app/anime/2200-nen-neko-no-kuni-nippon</loc>
-    <lastmod>2026-11-06</lastmod>
+    <lastmod>2027-01-01</lastmod>
     <changefreq>weekly</changefreq>
     <priority>0.7</priority>
   </url>
@@ -11962,12 +11998,6 @@
   <url>
     <loc>https://kuroanime-flax.vercel.app/anime/shonen-ashibe-go-go-goma-chan</loc>
     <lastmod>2026-12-02</lastmod>
-    <changefreq>weekly</changefreq>
-    <priority>0.7</priority>
-  </url>
-  <url>
-    <loc>https://kuroanime-flax.vercel.app/anime/huo-wang</loc>
-    <lastmod>2026-12-25</lastmod>
     <changefreq>weekly</changefreq>
     <priority>0.7</priority>
   </url>
@@ -12435,7 +12465,7 @@
   </url>
   <url>
     <loc>https://kuroanime-flax.vercel.app/anime/paris-no-isabelle</loc>
-    <lastmod>2026-11-06</lastmod>
+    <lastmod>2027-01-01</lastmod>
     <changefreq>weekly</changefreq>
     <priority>0.7</priority>
   </url>
@@ -13347,7 +13377,7 @@
   </url>
   <url>
     <loc>https://kuroanime-flax.vercel.app/anime/himitsu-no-akko-chan-2</loc>
-    <lastmod>2026-12-22</lastmod>
+    <lastmod>2027-01-01</lastmod>
     <changefreq>weekly</changefreq>
     <priority>0.7</priority>
   </url>
@@ -16815,7 +16845,7 @@
   </url>
   <url>
     <loc>https://kuroanime-flax.vercel.app/anime/xiang-ling-ji</loc>
-    <lastmod>2026-12-21</lastmod>
+    <lastmod>2027-01-01</lastmod>
     <changefreq>weekly</changefreq>
     <priority>0.7</priority>
   </url>
@@ -18909,7 +18939,7 @@
   </url>
   <url>
     <loc>https://kuroanime-flax.vercel.app/anime/magne-robo-gakeen</loc>
-    <lastmod>2026-12-19</lastmod>
+    <lastmod>2027-01-01</lastmod>
     <changefreq>weekly</changefreq>
     <priority>0.7</priority>
   </url>
@@ -23655,7 +23685,7 @@
   </url>
   <url>
     <loc>https://kuroanime-flax.vercel.app/anime/youkaiden-nekome-kozou</loc>
-    <lastmod>2026-12-18</lastmod>
+    <lastmod>2027-01-01</lastmod>
     <changefreq>weekly</changefreq>
     <priority>0.7</priority>
   </url>
@@ -24614,7 +24644,7 @@
     <priority>0.7</priority>
   </url>
   <url>
-    <loc>https://kuroanime-flax.vercel.app/anime/spooky-kitaro</loc>
+    <loc>https://kuroanime-flax.vercel.app/anime/spooky-kitaro-3360</loc>
     <lastmod>2026-10-18</lastmod>
     <changefreq>weekly</changefreq>
     <priority>0.7</priority>
@@ -25370,6 +25400,12 @@
     <priority>0.7</priority>
   </url>
   <url>
+    <loc>https://kuroanime-flax.vercel.app/anime/ever-night</loc>
+    <lastmod>2027-01-01</lastmod>
+    <changefreq>weekly</changefreq>
+    <priority>0.7</priority>
+  </url>
+  <url>
     <loc>https://kuroanime-flax.vercel.app/anime/great-doctor-miss-nine-2nd-season</loc>
     <lastmod>2026-11-07</lastmod>
     <changefreq>weekly</changefreq>
@@ -25779,7 +25815,7 @@
   </url>
   <url>
     <loc>https://kuroanime-flax.vercel.app/anime/skyers-5</loc>
-    <lastmod>2026-12-22</lastmod>
+    <lastmod>2027-01-01</lastmod>
     <changefreq>weekly</changefreq>
     <priority>0.7</priority>
   </url>
@@ -27416,6 +27452,12 @@
     <priority>0.7</priority>
   </url>
   <url>
+    <loc>https://kuroanime-flax.vercel.app/anime/shinshuu-sudama-hen</loc>
+    <lastmod>2027-01-01</lastmod>
+    <changefreq>weekly</changefreq>
+    <priority>0.7</priority>
+  </url>
+  <url>
     <loc>https://kuroanime-flax.vercel.app/anime/hare-guu-movie-special-the-illusive-pilot-film</loc>
     <lastmod>2026-11-21</lastmod>
     <changefreq>weekly</changefreq>
@@ -28312,12 +28354,6 @@
   <url>
     <loc>https://kuroanime-flax.vercel.app/anime/virtually-real-cybervenus-feifei</loc>
     <lastmod>2026-12-31</lastmod>
-    <changefreq>weekly</changefreq>
-    <priority>0.7</priority>
-  </url>
-  <url>
-    <loc>https://kuroanime-flax.vercel.app/anime/ever-night</loc>
-    <lastmod>2026-11-07</lastmod>
     <changefreq>weekly</changefreq>
     <priority>0.7</priority>
   </url>
@@ -30664,6 +30700,12 @@
   <url>
     <loc>https://kuroanime-flax.vercel.app/anime/tengai-makyou-ziria-oboro-hen</loc>
     <lastmod>2026-11-06</lastmod>
+    <changefreq>weekly</changefreq>
+    <priority>0.7</priority>
+  </url>
+  <url>
+    <loc>https://kuroanime-flax.vercel.app/anime/bologee-story</loc>
+    <lastmod>2027-01-01</lastmod>
     <changefreq>weekly</changefreq>
     <priority>0.7</priority>
   </url>
