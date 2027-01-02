@@ -5399,11 +5399,43 @@ def _vg_parse_clause(clause, kb, ctx, history):
     if re.match(rf"^(?:open|show|go to|take me to|navigate to|check|view)\s+{_VG_LIST_WORDS}$", c) or c in ("my list", "watchlist"):
         return {"type": "navigate", "view": "watchlist"}
     m = re.match(r"^(?:browse|explore)\b\s*(.*)$", c) \
+        or re.match(r"^(?:open|go to|take me to|show|navigate to)\s+(?:the\s+)?(?:browse|explore)(?:\s+page)?\s*(.*)$", c) \
         or re.match(r"^(?:open|go to|take me to|show)\s+(?:the\s+)?(.*?)\s*(?:genre|category|section|browse page|explore page)$", c)
     if m:
         genres = _detect_query_genres(m.group(1) or "")
         return {"type": "navigate", "view": "browse",
                 "genre": _vg_genre_display(kb, genres[0]) if genres else ""}
+
+    # 5b. Open Website Control (scroll, server switch, seek, quality, subtitles, click card)
+    m = re.match(r"^scroll\s+(?:.*?\b(episodes?|comments?|seasons?|top|bottom)\b|(up|down)\b)", c)
+    if m:
+        tgt = (m.group(1) or m.group(2) or "down").rstrip("s")
+        tgt_map = {"episode": "episodes", "comment": "comments", "season": "seasons"}
+        return {"type": "scroll", "target": tgt_map.get(tgt, tgt)}
+    m = re.match(r"^(?:switch|change)\s+(?:server\s+)?(?:to\s+)?(?:server\s+)?(zokoanime|zoko|munib(?:\s+server)?|haseeb(?:\s+server)?|auto|best|healthy)\b", c)
+    if m:
+        raw_s = m.group(1)
+        srv = "ZokoAnime" if raw_s.startswith("zoko") else ("Munib Server" if raw_s.startswith("munib") else ("Haseeb" if raw_s.startswith("haseeb") else "auto"))
+        return {"type": "switch_server", "server_name": srv}
+    m = re.match(r"^(?:jump|skip|seek)\s+(forward|ahead|back|backward|rewind)\s+(\d+)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes)?\b", c)
+    if m:
+        amt = int(m.group(2))
+        unit = (m.group(3) or "s").lower()
+        secs = amt * 60 if unit.startswith("m") else amt
+        if m.group(1) in ("back", "backward", "rewind"):
+            secs = -secs
+        return {"type": "seek", "delta": secs}
+    m = re.match(r"^(?:subtitles?|subs?)\s+(on|off|enable|disable)\b", c) or re.match(r"^(turn|switch)\s+(on|off)\s+(?:the\s+)?(?:subtitles?|subs?)\b", c)
+    if m:
+        val = m.group(2) if m.group(1) in ("turn", "switch") else m.group(1)
+        return {"type": "set_subtitles", "enabled": val in ("on", "enable")}
+    m = re.match(r"^(?:set\s+)?quality\s+(?:to\s+)?(auto|1080p?|720p?|480p?|360p?)\b", c)
+    if m:
+        return {"type": "set_quality", "quality": m.group(1)}
+    m = re.match(r"^(?:open|click)\s+(?:the\s+)?(first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th)\s+(?:one|card|anime|show)\b", c)
+    if m:
+        ord_map = {"first": 1, "1st": 1, "second": 2, "2nd": 2, "third": 3, "3rd": 3, "fourth": 4, "4th": 4, "fifth": 5, "5th": 5}
+        return {"type": "click_card", "index": ord_map.get(m.group(1), 1)}
 
     # 6. Open an anime page
     m = re.match(r"^(?:open|show me|show|go to|take me to|pull up|bring up)\s+(?:the\s+)?(?:page|details?|info)?\s*(?:for|of|on|about)?\s*(.+?)(?:\s+(?:page|details?|info))?$", c)
@@ -5470,7 +5502,7 @@ _VG_BATCH_LIST_RE = re.compile(
 _VG_URL_OR_RESEARCH_RE = re.compile(
     r"https?://|www\.|youtu\.be/|youtube\.com/|instagram\.com/|"
     r"\bsearch\b.{0,24}\b(?:web|online|google|internet|youtube|insta(?:gram)?|news|articles?|wiki(?:pedia)?|headline)\b|"
-    r"\b(?:latest news|anime news|live (?:anime )?news|release date|announced|season \d+ release|what'?s new|upcoming season|browse|read (?:this )?(?:link|url|video|reel|post|page|article|site))\b|"
+    r"\b(?:latest news|anime news|live (?:anime )?news|release date|announced|season \d+ release|what'?s new|upcoming season|browse\s+(?:the\s+|this\s+)?(?:web|site|url|link|page|online|internet)|read (?:this )?(?:link|url|video|reel|post|page|article|site))\b|"
     r"\b(?:find|pick|get|give|recommend|suggest|put|add|ad|save|bookmark)\s+\d+\s+.*?\b(?:list|library|libary|watchlist)\b",
     re.I,
 )
@@ -5625,6 +5657,21 @@ def _vg_describe_action(a):
         if v == "browse":
             return f"Opening Browse{(' → **' + a['genre'] + '**') if a.get('genre') else ''}"
         return {"home": "Taking you home", "watchlist": "Opening your list"}.get(v, "Navigating")
+    if typ == "scroll":
+        return f"Scrolling to **{a.get('target', 'down')}**"
+    if typ == "switch_server":
+        return f"Switching stream server to **{a.get('server_name', 'auto')}**"
+    if typ == "seek":
+        d = a.get("delta")
+        if d is not None:
+            return f"Jumping {'forward' if d >= 0 else 'back'} **{abs(int(d))}s**"
+        return f"Seeking to **{_vg_fmt_time(a.get('seconds', 0))}**"
+    if typ == "set_subtitles":
+        return f"Turning subtitles **{'ON' if a.get('enabled') else 'OFF'}**"
+    if typ == "set_quality":
+        return f"Setting video quality to **{a.get('quality', 'auto')}**"
+    if typ == "click_card":
+        return f"Opening card **#{a.get('index', 1)}** on screen"
     return "Done"
 
 
@@ -5709,6 +5756,47 @@ def _vg_validate_actions(actions, kb):
                     a["time"] = max(0, int(float(a.get("time") or 0)))
                 except Exception:
                     a["time"] = 0
+        elif a["type"] == "set_watchlist_status":
+            try:
+                aid = int(a.get("anime_id"))
+            except Exception:
+                continue
+            it = by_id.get(aid)
+            if not it:
+                continue
+            a["anime_id"] = aid
+            a["title"] = a.get("title") or _vg_title(it)
+            a["poster"] = a.get("poster") or it.get("poster_large") or it.get("poster_url") or ""
+            a["anime_type"] = a.get("anime_type") or it.get("type") or "TV"
+            a["anilist_score"] = it.get("score")
+            if a.get("status") not in ("watching", "completed", "plan_to_watch", "dropped", None):
+                a["status"] = None
+        elif a["type"] == "seek":
+            if a.get("delta") is not None:
+                try:
+                    a["delta"] = int(float(a["delta"]))
+                except Exception:
+                    continue
+            else:
+                try:
+                    a["seconds"] = max(0, int(float(a.get("seconds") or 0)))
+                except Exception:
+                    continue
+        elif a["type"] == "scroll":
+            if str(a.get("target") or "down").lower() not in ("top", "bottom", "up", "down", "episodes", "comments", "seasons"):
+                a["target"] = "down"
+        elif a["type"] == "open_modal":
+            if str(a.get("modal") or "").lower() not in ("share", "trailer", "watchlist", "settings"):
+                continue
+        elif a["type"] == "click_card":
+            try:
+                a["index"] = max(1, min(12, int(a.get("index") or 1)))
+            except Exception:
+                continue
+        elif a["type"] in ("set_filters", "switch_server", "set_quality", "set_subtitles", "open_season", "navigate", "player"):
+            pass
+        else:
+            continue
         out.append(a)
     max_cap = 30 if all(x.get("type") in ("add_to_list", "add_many_to_list", "remove_from_list") for x in out) else 6
     return out[:max_cap]
@@ -6919,6 +7007,70 @@ def _vg_execute_tool(name, args, kb, ctx):
             "genre": args.get("genre") or "",
             "query": args.get("query") or ""
         }
+    elif name == "inspect_current_page":
+        ps = (ctx or {}).get("page_state") or {}
+        if not ps:
+            return {"ok": True, "view": (ctx or {}).get("current_view") or "unknown", "note": "No detailed page snapshot available."}
+        return {"ok": True, "page_state": ps}
+    elif name == "control_ui":
+        act = str(args.get("action") or "").lower().strip()
+        if act == "scroll":
+            return {"action_queued": True, "type": "scroll", "target": str(args.get("target") or "down").lower()}
+        if act == "set_filters":
+            return {
+                "action_queued": True,
+                "type": "set_filters",
+                "genre": args.get("genre"),
+                "type_filter": args.get("type_filter"),
+                "status": args.get("status"),
+                "audio": args.get("audio"),
+                "sort": args.get("sort"),
+            }
+        if act == "click_card":
+            return {"action_queued": True, "type": "click_card", "index": int(args.get("index") or 1)}
+        if act == "open_modal":
+            return {"action_queued": True, "type": "open_modal", "modal": str(args.get("modal") or "").lower()}
+        if act == "open_season":
+            return {
+                "action_queued": True,
+                "type": "open_season",
+                "season_anime_id": args.get("season_anime_id"),
+                "season_number": args.get("season_number"),
+            }
+        return {"error": f"Unsupported UI action '{act}'"}
+    elif name == "control_stream":
+        act = str(args.get("action") or "").lower().strip()
+        if act == "switch_server":
+            return {"action_queued": True, "type": "switch_server", "server_name": args.get("server_name") or "auto"}
+        if act == "set_quality":
+            return {"action_queued": True, "type": "set_quality", "quality": args.get("quality") or "auto"}
+        if act == "set_subtitles":
+            return {"action_queued": True, "type": "set_subtitles", "enabled": bool(args.get("enabled", True))}
+        if act == "seek":
+            if args.get("delta") is not None:
+                return {"action_queued": True, "type": "seek", "delta": int(float(args["delta"]))}
+            return {"action_queued": True, "type": "seek", "seconds": max(0, int(float(args.get("seconds") or 0)))}
+        return {"error": f"Unsupported stream action '{act}'"}
+    elif name == "update_watchlist_status":
+        aid = args.get("anime_id")
+        try:
+            aid_i = int(aid)
+        except Exception:
+            return {"error": "Valid anime_id is required."}
+        it = by_id.get(aid_i)
+        if not it:
+            return {"error": f"Anime #{aid_i} not found in catalog."}
+        return {
+            "action_queued": True,
+            "type": "set_watchlist_status",
+            "anime_id": aid_i,
+            "title": _vg_title(it),
+            "poster": it.get("poster_large") or it.get("poster_url") or "",
+            "anime_type": it.get("type") or "TV",
+            "anilist_score": it.get("score"),
+            "status": args.get("status"),
+            "is_favorite": args.get("is_favorite"),
+        }
     return {"error": f"Unknown tool {name}"}
 
 
@@ -7144,6 +7296,64 @@ _GEMINI_TOOLS_DECLARATIONS = [
                 "limit": {"type": "INTEGER", "description": "Max results (1-10, default 5)"}
             },
             "required": ["query"]
+        }
+    },
+    {
+        "name": "inspect_current_page",
+        "description": "Inspect the user's live screen state on KuroAnime: active view, scroll position, active Browse filters, visible anime cards (with 1-based index & ID), player state (time, paused, server, health, subtitles), and detail page state.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {}
+        }
+    },
+    {
+        "name": "control_ui",
+        "description": "Openly control the KuroAnime UI: scroll ('top','bottom','up','down','episodes','comments','seasons'), set_filters (browse genre/type_filter/status/audio/sort), click_card (1-based index of visible card on screen), open_modal ('share','trailer','watchlist','settings'), or open_season (season_anime_id or season_number).",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "action": {"type": "STRING", "description": "One of: scroll, set_filters, click_card, open_modal, open_season"},
+                "target": {"type": "STRING", "description": "Scroll target: top, bottom, up, down, episodes, comments, seasons"},
+                "genre": {"type": "STRING", "description": "Genre filter for set_filters"},
+                "type_filter": {"type": "STRING", "description": "Format filter (TV, MOVIE, OVA, ONA) for set_filters"},
+                "status": {"type": "STRING", "description": "Status filter for set_filters"},
+                "audio": {"type": "STRING", "description": "sub or dub for set_filters"},
+                "sort": {"type": "STRING", "description": "popular, newest, or score for set_filters"},
+                "index": {"type": "INTEGER", "description": "1-based visible card index for click_card"},
+                "modal": {"type": "STRING", "description": "Modal name for open_modal: share, trailer, watchlist, settings"},
+                "season_anime_id": {"type": "INTEGER", "description": "Target season anime ID for open_season"},
+                "season_number": {"type": "INTEGER", "description": "1-based season index for open_season"}
+            },
+            "required": ["action"]
+        }
+    },
+    {
+        "name": "control_stream",
+        "description": "Control the live video stream: switch_server ('ZokoAnime','Munib Server','Haseeb','auto'), set_quality ('auto','1080','720','480'), set_subtitles (enabled true/false), or seek (absolute seconds OR relative delta seconds).",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "action": {"type": "STRING", "description": "One of: switch_server, set_quality, set_subtitles, seek"},
+                "server_name": {"type": "STRING", "description": "Server name or 'auto' for switch_server"},
+                "quality": {"type": "STRING", "description": "auto, 1080, 720, 480 for set_quality"},
+                "enabled": {"type": "BOOLEAN", "description": "Enable/disable subtitles for set_subtitles"},
+                "seconds": {"type": "INTEGER", "description": "Absolute seek timestamp in seconds"},
+                "delta": {"type": "INTEGER", "description": "Relative seek offset in seconds (e.g. 30 or -15)"}
+            },
+            "required": ["action"]
+        }
+    },
+    {
+        "name": "update_watchlist_status",
+        "description": "Update an anime's status in the user's library ('watching', 'completed', 'plan_to_watch', 'dropped') and/or toggle is_favorite.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "anime_id": {"type": "INTEGER", "description": "Numeric KuroAnime ID"},
+                "status": {"type": "STRING", "description": "watching, completed, plan_to_watch, or dropped"},
+                "is_favorite": {"type": "BOOLEAN", "description": "Mark or unmark as favorite"}
+            },
+            "required": ["anime_id"]
         }
     }
 ]
@@ -9611,6 +9821,22 @@ def _vegeta_system_prompt(kb, context, user_context=None):
             watch_ctx_lines.append(f"- Completed: {', '.join(taste['completed'][:6])}")
         if taste.get("dropped"):
             watch_ctx_lines.append(f"- Dropped (avoid similar / never recommend): {', '.join(taste['dropped'][:5])}")
+        ps = user_context.get("page_state") or {}
+        if isinstance(ps, dict) and ps:
+            if ps.get("view"):
+                watch_ctx_lines.append(f"- Live screen view: {ps.get('view')} (scroll {ps.get('scroll_y', 0)}/{ps.get('scroll_max', 0)})")
+            pl = ps.get("player") or {}
+            if pl:
+                srvs = ", ".join(f"{sv.get('name')}({sv.get('health')})" for sv in (pl.get("available_servers") or []))
+                watch_ctx_lines.append(
+                    f"- Live player: {'PAUSED' if pl.get('paused') else 'PLAYING'} at {pl.get('current_time', 0)}s/{pl.get('duration', 0)}s "
+                    f"| audio={pl.get('audio')} | server={pl.get('active_server')} | subs={'ON' if pl.get('subtitles_on') else 'OFF'}"
+                    + (f" | servers=[{srvs}]" if srvs else "")
+                )
+            vc = ps.get("visible_cards") or []
+            if vc:
+                vc_txt = ", ".join(f"#{c.get('index')} {c.get('title')} [ID {c.get('anime_id')}]" for c in vc[:8])
+                watch_ctx_lines.append(f"- Visible cards on screen: {vc_txt}")
 
     watch_ctx_block = ""
     if watch_ctx_lines:
@@ -9640,7 +9866,7 @@ YOU ARE AN AGENTIC RESEARCHER WITH A BACKEND BROWSER & TOOLS (very important)
   - read_instagram(url): When the user shares an Instagram Reel, post, or profile URL, IMMEDIATELY call read_instagram to extract its public caption, hashtags, and mentions, then match any mentioned anime via search_catalog or web_search. If Instagram returns gated=true (private/login wall), say so honestly without guessing.
   - web_search(query, scope) & browse_url(url): Use web_search (scope='general', 'news', 'wiki', or 'youtube') and follow up with browse_url(url) to visit websites, follow outbound links, verify new season announcements, dates, studios, or read any pasted URL! Use query_anilist_live(query) for real-time airing schedules & upcoming seasons. Use search_anime_encyclopedia(query) FIRST for any factual question about an anime, film, OVA or its characters: it is your offline memory of every anime on AniList, including titles KuroAnime does not host (say so honestly when a title is not on KuroAnime).
   - Include brief clickable source citations like [YouTube](https://...) or [Anime News Network](https://...) alongside [Watch on KuroAnime](#anime/ID) when citing live external pages.
-- Action tools: play_anime, open_anime_page, add_to_my_list, remove_from_my_list, control_player, navigate. When the user asks you to DO something (play, resume, next episode, switch to dub, add/remove from list, open a page, browse a genre, search), CALL the action tool. Never claim you did something without calling the tool.
+- Open Website Control Tools: inspect_current_page, control_ui (scroll, set_filters, click_card, open_modal, open_season), control_stream (switch_server, set_quality, set_subtitles, seek), update_watchlist_status (watching/completed/plan_to_watch/dropped/favorite), play_anime, open_anime_page, add_to_my_list, remove_from_my_list, control_player, navigate. You can chain multiple actions freely when the user asks you to drive the site (e.g. "scroll down to comments", "filter dark fantasy and open the second one", "switch to Munib Server and jump forward 30s", "mark Solo Leveling completed"). Never claim you did something without calling the tool.
 - Batch Library Curation Skill: When the user asks to find/curate multiple shows and put/save/add them into their library or list (e.g. "find 10 romance anime and put them in my library", "add 5 top isekai to my list"), FIRST call search_catalog with the requested genre/filters and limit (up to 30), optionally avoid titles already in the user's My List / Continue Watching, and THEN call add_to_my_list ONCE passing all chosen IDs in anime_ids=[...]. List each added title with its [Watch on KuroAnime](#anime/ID) link!
 - Pronouns like "it", "this one", "the second one" refer to the anime currently on screen or the ones you just mentioned; resolve them to IDs from earlier tool results or watch state.
 - Only use anime IDs that came from tool results, the watch state, or the facts below. If a search returns nothing, say so honestly.

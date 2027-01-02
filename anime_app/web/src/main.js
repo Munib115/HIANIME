@@ -7510,6 +7510,155 @@ document.addEventListener('DOMContentLoaded', () => {
             if (trBtn) trBtn.click();
           }, 900);
         }
+      } else if (a.type === 'scroll') {
+        const target = String(a.target || 'down').toLowerCase();
+        if (target === 'top') window.scrollTo({ top: 0, behavior: 'smooth' });
+        else if (target === 'bottom') window.scrollTo({ top: document.documentElement.scrollHeight, behavior: 'smooth' });
+        else if (target === 'up') window.scrollBy({ top: -Math.round(window.innerHeight * 0.75), behavior: 'smooth' });
+        else if (target === 'episodes') {
+          (document.getElementById('episodes-grid-list') || document.getElementById('player-episodes-drawer'))?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        } else if (target === 'comments') {
+          (document.getElementById('player-discussion-section') || document.getElementById('detail-discussion-section'))?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        } else if (target === 'seasons') {
+          document.querySelector('.seasons-block, .seasons-track')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        } else {
+          window.scrollBy({ top: Math.round(window.innerHeight * 0.75), behavior: 'smooth' });
+        }
+      } else if (a.type === 'set_filters') {
+        switchTab('browse');
+        if (a.genre !== undefined) state.browseGenre = String(a.genre || '');
+        if (a.type_filter !== undefined) state.browseType = String(a.type_filter || '');
+        if (a.status !== undefined) state.browseStatus = String(a.status || '');
+        if (a.audio !== undefined) state.browseAudio = String(a.audio || '');
+        if (a.sort !== undefined) state.browseSort = String(a.sort || 'popular');
+        state.browsePage = 1;
+        state.browseMode = 'browse';
+        if (typeof fetchBrowseResults === 'function') fetchBrowseResults();
+        showToast('Updated browse filters');
+      } else if (a.type === 'switch_server') {
+        const list = state.currentStreams?.[state.activeAudioType] || [];
+        if (list.length > 0) {
+          const want = String(a.server_name || 'auto').toLowerCase();
+          let targetIdx = -1;
+          if (want === 'auto' || want === 'best' || want === 'healthy') {
+            targetIdx = pickBestServerIndex(list, state.failedServerUrls || new Set());
+          } else {
+            targetIdx = list.findIndex(s => String(s?.server_name || '').toLowerCase().includes(want));
+          }
+          if (targetIdx !== -1) {
+            state.activeServerIndex = targetIdx;
+            if (list[targetIdx]?.server_name) state.preferredServerName = list[targetIdx].server_name;
+            renderServerChips();
+            const curTime = activePlayerInstance?.getCurrentTime?.() || 0;
+            loadStreamIntoPlayer(curTime);
+            showToast(`Switched server to ${list[targetIdx].server_name || 'backup'}`);
+          } else {
+            showToast(`Server "${a.server_name}" not available for this episode`);
+          }
+        }
+      } else if (a.type === 'set_quality') {
+        const wantQ = String(a.quality || 'auto').toLowerCase().replace('p', '');
+        if (activePlayerInstance && typeof activePlayerInstance.applyQuality === 'function') {
+          const qualities = activePlayerInstance.streamData?.qualities || [];
+          let qIdx = 'auto';
+          if (wantQ !== 'auto' && qualities.length) {
+            const foundIdx = qualities.findIndex(q => String(q.label || q.height || '').includes(wantQ));
+            if (foundIdx !== -1) qIdx = String(foundIdx);
+          }
+          const curTime = activePlayerInstance.getCurrentTime?.() || 0;
+          activePlayerInstance.applyQuality(qIdx, { seekTime: curTime, silent: false });
+          showToast(`Video quality set to ${wantQ === 'auto' ? 'Auto' : wantQ + 'p'}`);
+        }
+      } else if (a.type === 'set_subtitles') {
+        if (activePlayerInstance) {
+          const enable = Boolean(a.enabled);
+          activePlayerInstance.activeSubIndex = enable ? 0 : -1;
+          if (!enable) {
+            const subLayer = activePlayerInstance.root?.querySelector('#nf-subtitle-layer');
+            if (subLayer) subLayer.innerHTML = '';
+          }
+          showToast(`Subtitles turned ${enable ? 'ON' : 'OFF'}`);
+        }
+      } else if (a.type === 'seek') {
+        if (activePlayerInstance && typeof activePlayerInstance.seekTo === 'function') {
+          const cur = activePlayerInstance.getCurrentTime?.() || 0;
+          const target = a.delta !== undefined && a.delta !== null
+            ? Math.max(0, cur + Number(a.delta || 0))
+            : Math.max(0, Number(a.seconds || 0));
+          activePlayerInstance.seekTo(target);
+          showToast(`Jumped to ${Math.floor(target / 60)}:${String(Math.floor(target % 60)).padStart(2, '0')}`);
+        }
+      } else if (a.type === 'open_season') {
+        const seasons = state.activeAnimeData?.seasons || [];
+        let targetSeasonId = Number(a.season_anime_id || 0);
+        if (!targetSeasonId && a.season_number && seasons.length) {
+          const sIdx = Math.max(0, Math.min(seasons.length - 1, Number(a.season_number) - 1));
+          targetSeasonId = Number(seasons[sIdx]?.season_anime_id || 0);
+        }
+        if (targetSeasonId) {
+          toggleVegetaChat(false);
+          openAnimeDetail(targetSeasonId, false);
+        }
+      } else if (a.type === 'set_watchlist_status') {
+        const aid = Number(a.anime_id);
+        const allowedStatuses = new Set(['watching', 'completed', 'plan_to_watch', 'dropped']);
+        const newStatus = allowedStatuses.has(String(a.status || '').toLowerCase())
+          ? String(a.status).toLowerCase()
+          : null;
+        if (aid) {
+          let entry = state.watchlist.find(w => Number(w.anime_id) === aid);
+          if (!entry) {
+            entry = {
+              anime_id: aid,
+              title: a.title || 'Anime',
+              poster: a.poster || '',
+              type: a.anime_type || 'TV',
+              anilist_score: a.anilist_score,
+              status: newStatus || 'plan_to_watch',
+              is_favorite: Boolean(a.is_favorite),
+              added_at: Date.now(),
+            };
+            state.watchlist.unshift(entry);
+          } else {
+            if (newStatus) entry.status = newStatus;
+            if (a.is_favorite !== undefined) entry.is_favorite = Boolean(a.is_favorite);
+          }
+          localStorage.setItem('kuro_watchlist', JSON.stringify(state.watchlist));
+          saveLibraryItemToCloud(entry, true);
+          syncCardSavedBadges(aid, true);
+          if (getActiveViewId() === 'view-watchlist') renderWatchlist();
+          showToast(`Updated ${entry.title}${newStatus ? ` → ${newStatus.replace(/_/g, ' ')}` : ''}${a.is_favorite ? ' ★' : ''}`);
+        }
+      } else if (a.type === 'open_modal') {
+        const modal = String(a.modal || '').toLowerCase();
+        if (modal === 'share') {
+          const btn = document.getElementById('player-share-btn') || document.getElementById('detail-share-btn');
+          if (btn) btn.click();
+        } else if (modal === 'trailer') {
+          document.getElementById('detail-trailer-btn')?.click();
+        } else if (modal === 'watchlist') {
+          toggleVegetaChat(false);
+          switchTab('watchlist');
+        } else if (modal === 'settings') {
+          document.getElementById('btn-settings')?.click();
+        }
+      } else if (a.type === 'click_card') {
+        const idx = Math.max(1, Number(a.index || 1)) - 1;
+        const cards = Array.from(document.querySelectorAll('.anime-card[data-id], .hero-card[data-id]'))
+          .filter(el => el.offsetParent !== null);
+        const chosen = cards[idx];
+        const aid = chosen ? Number(chosen.getAttribute('data-id') || 0) : 0;
+        if (aid) {
+          toggleVegetaChat(false);
+          openAnimeDetail(aid, false);
+          showToast(`Opening #${idx + 1} on screen...`);
+        } else {
+          showToast(`Could not find card #${idx + 1} on this screen`);
+        }
+      }
+      // Small breathing room between chained UI actions so users can watch Vegeta navigate
+      if (actionsList.length > 1) {
+        await new Promise(r => setTimeout(r, 250));
       }
     }
 
@@ -7618,6 +7767,60 @@ document.addEventListener('DOMContentLoaded', () => {
       is_favorite: Boolean(w.is_favorite)
     }));
 
+    const visibleCards = Array.from(document.querySelectorAll('.anime-card[data-id], .hero-card[data-id]'))
+      .filter(el => el.offsetParent !== null)
+      .slice(0, 12)
+      .map((el, i) => ({
+        index: i + 1,
+        anime_id: Number(el.getAttribute('data-id') || 0),
+        title: (el.querySelector('.card-title, .anime-card-title, h3')?.textContent || el.getAttribute('title') || '').trim().slice(0, 60)
+      }))
+      .filter(c => c.anime_id > 0);
+
+    const activeStreamList = state.currentStreams?.[state.activeAudioType] || [];
+    const playerState = activePlayerInstance && !activePlayerInstance.isDestroyed ? {
+      paused: Boolean(activePlayerInstance.video?.paused),
+      current_time: Math.round(activePlayerInstance.getCurrentTime?.() || 0),
+      duration: Math.round(activePlayerInstance.video?.duration || 0),
+      audio: state.activeAudioType,
+      active_server: activeStreamList[state.activeServerIndex]?.server_name || '',
+      available_servers: activeStreamList.map(s => ({
+        name: s.server_name || '',
+        health: getServerHealthInfo(s.server_name).status
+      })),
+      subtitles_on: (activePlayerInstance.activeSubIndex ?? -1) >= 0,
+      has_next_ep: state.activeEpisodeIndex < (state.activeEpisodes?.length || 0) - 1,
+    } : null;
+
+    const detailState = state.activeAnimeData ? {
+      anime_id: state.activeAnimeData.anime_id,
+      seasons: (state.activeAnimeData.seasons || []).slice(0, 12).map((s, idx) => ({
+        index: idx + 1,
+        season_anime_id: s.season_anime_id,
+        name: s.season_name
+      })),
+      episode_count: (state.activeEpisodes || []).length,
+      in_watchlist: isWatchlisted(state.activeAnimeData.anime_id),
+      next_airing: state.activeAnimeData.next_airing || null,
+    } : null;
+
+    const pageState = {
+      view: getActiveViewId(),
+      hash: (location.hash || '').slice(0, 100),
+      scroll_y: Math.round(window.scrollY || 0),
+      scroll_max: Math.max(0, Math.round(document.documentElement.scrollHeight - window.innerHeight)),
+      filters: {
+        genre: state.browseGenre || '',
+        type: state.browseType || '',
+        status: state.browseStatus || '',
+        audio: state.browseAudio || '',
+        sort: state.browseSort || '',
+      },
+      visible_cards: visibleCards,
+      player: playerState,
+      detail: detailState,
+    };
+
     const userContext = {
       current_anime: currentAnime,
       continue_watching: continueWatching,
@@ -7625,7 +7828,8 @@ document.addEventListener('DOMContentLoaded', () => {
       completed_ids: completedHistoryIds,
       my_list: mySavedList,
       library_count: (state.watchlist || []).length,
-      current_view: getActiveViewId()
+      current_view: getActiveViewId(),
+      page_state: pageState,
     };
 
     const payload = {
