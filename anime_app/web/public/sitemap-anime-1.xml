@@ -38450,6 +38450,12 @@
     <priority>0.7</priority>
   </url>
   <url>
+    <loc>https://kuroanime-flax.vercel.app/anime/paris-ni-saku-etoile</loc>
+    <lastmod>2027-01-02</lastmod>
+    <changefreq>weekly</changefreq>
+    <priority>0.7</priority>
+  </url>
+  <url>
     <loc>https://kuroanime-flax.vercel.app/anime/raison-detre</loc>
     <lastmod>2026-12-21</lastmod>
     <changefreq>weekly</changefreq>
@@ -53992,12 +53998,6 @@
   <url>
     <loc>https://kuroanime-flax.vercel.app/anime/houkago-initiation</loc>
     <lastmod>1792936574</lastmod>
-    <changefreq>weekly</changefreq>
-    <priority>0.7</priority>
-  </url>
-  <url>
-    <loc>https://kuroanime-flax.vercel.app/anime/twin-princesses-of-the-wonder-planet-1001886</loc>
-    <lastmod>2026-11-18</lastmod>
     <changefreq>weekly</changefreq>
     <priority>0.7</priority>
   </url>
